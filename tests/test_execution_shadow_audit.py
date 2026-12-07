@@ -11,6 +11,7 @@ import pytest
 import rfc8785
 
 from insider_alerts.execution import shadow_audit
+from insider_alerts.execution.calendar import CALENDAR_SHA256, CALENDAR_THROUGH_2027_SHA256
 from insider_alerts.execution.shadow_audit import (
     build_report,
     classification,
@@ -39,7 +40,10 @@ from insider_alerts.execution.shadow_audit import (
         ("2026-09-03", "2026-09-03T13:30:00+00:00", "target", "unverified_intraday_barrier_result"),
         ("2026-09-03", "2026-09-03T13:30:00+00:00", "stop", "unverified_intraday_barrier_result"),
         ("2026-09-07", "2026-09-07T20:00:00+00:00", "time", "unverifiable_exit_timestamp"),
-        ("2027-01-04", "2027-01-04T20:00:00+00:00", "time", "unverifiable_exit_timestamp"),
+        ("2027-01-04", "2027-01-04T20:00:00+00:00", "time",
+         "invalid_time_exit_before_session_close"),
+        ("2027-11-26", "2027-11-26T18:00:00+00:00", "time", "unverified_completed_day_result"),
+        ("2028-01-04", "2028-01-04T20:00:00+00:00", "time", "unverifiable_exit_timestamp"),
         ("2026-09-03", "2026-09-03T20:00:00", "time", "unverifiable_exit_timestamp"),
         ("bad", "bad", "time", "unverifiable_exit_timestamp"),
     ],
@@ -55,19 +59,24 @@ def test_classification_never_claims_valid_profit(
     assert summary([row])["portfolio_performance_validated"] is False
 
 
-def test_report_preserves_database_and_binds_original_rows(tmp_path: Path) -> None:
+@pytest.mark.parametrize("day,calendar_digest", [
+    ("2026-09-03", CALENDAR_SHA256),
+    ("2027-01-04", CALENDAR_THROUGH_2027_SHA256),
+])
+def test_report_preserves_database_and_binds_original_rows(
+    tmp_path: Path, day: str, calendar_digest: str,
+) -> None:
     ledger = tmp_path / "ledger.db"
     with sqlite3.connect(ledger) as conn:
         conn.execute(
             "CREATE TABLE shadow_trades (packet_id TEXT,exit_session TEXT,"
             "closed_at TEXT,exit_reason TEXT)"
         )
-        conn.execute(
-            "INSERT INTO shadow_trades VALUES ('p','2026-09-03','2026-09-03T13:30:00+00:00','time')"
-        )
+        conn.execute("INSERT INTO shadow_trades VALUES ('p',?,?,'time')", (day, f"{day}T15:00:00Z"))
     before = ledger.read_bytes()
     report = build_report(ledger, datetime(2026, 9, 12, tzinfo=UTC))
     assert ledger.read_bytes() == before
+    assert report["calendar_sha256"] == calendar_digest
     annotation = report["annotations"][0]
     assert (
         annotation["original_row_sha256"]

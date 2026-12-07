@@ -14,16 +14,17 @@ from typing import Any, Literal
 from insider_alerts.backtest.models import DailyBar
 from insider_alerts.execution.calendar import (
     CALENDAR_SHA256,
+    CALENDAR_THROUGH_2027_SHA256,
     ENTRY_HORIZON_LIMIT,
-    ENTRY_RENEWAL_START,
-    FALLBACK_ENTRY_EXPIRY,
-    MANAGEMENT_RECOVERY_START,
     NEW_YORK,
     PROJECTION_MANAGEMENT_ONLY,
     SOURCE,
+    SOURCE_THROUGH_2027,
     bounds,
     calendar_dates,
     entry_approval,
+    entry_approval_expiry,
+    has_published_hours,
     parse_native_schedule,
     validate_contract_hours,
     validate_future_projection_recovery,
@@ -177,6 +178,8 @@ class IbkrBroker:
             raise IbkrExecutionError("CALENDAR_INVALID_REQUEST")
         today = around.astimezone(NEW_YORK).date()
         end = today + timedelta(days=45)
+        start = end - timedelta(days=count - 1)
+        window_uses_2027 = start.year <= 2027 <= end.year
         # Coverage includes the whole final NY date, even before today's open.
         # Resolve the target date's zone offset rather than carrying UTC time
         # across midnight or a DST transition.
@@ -225,7 +228,7 @@ class IbkrBroker:
             if schedule is None:
                 if not reason or not self._allow_calendar_fallback:
                     raise IbkrExecutionError("CALENDAR_FALLBACK_NOT_AUTHORIZED")
-                source = SOURCE
+                source = SOURCE_THROUGH_2027 if window_uses_2027 else SOURCE
                 expected = calendar_dates(around, count)
                 details = await asyncio.wait_for(
                     self.ib.reqContractDetailsAsync(contract), _SCHEDULE_TIMEOUT_SECONDS
@@ -239,7 +242,6 @@ class IbkrBroker:
                 )
             else:
                 expected = native_dates
-                start = end - timedelta(days=count - 1)
                 # IBKR can return a wider schedule than the requested date window.
                 # Validate ALL rows above (including extras), then enforce coverage
                 # and horizon minimums only within the window consumers requested.
@@ -247,9 +249,9 @@ class IbkrBroker:
                 known = {
                     day
                     for offset in range(count)
-                    if (day := start + timedelta(days=offset)).year == 2026 and bounds(day)
+                    if has_published_hours(day := start + timedelta(days=offset)) and bounds(day)
                 }
-                if {day for day in expected if day.year == 2026} != known:
+                if {day for day in expected if has_published_hours(day)} != known:
                     raise IbkrExecutionError("CALENDAR_SCHEDULE_COVERAGE_MISMATCH")
                 if (
                     sum(day > today for day in expected) < 10
@@ -271,11 +273,10 @@ class IbkrBroker:
             receipt.update(
                 source=source,
                 fallback_reason=reason,
-                calendar_sha256=CALENDAR_SHA256,
-                entry_expiry_et=str(
-                    MANAGEMENT_RECOVERY_START if today < ENTRY_RENEWAL_START
-                    else FALLBACK_ENTRY_EXPIRY
+                calendar_sha256=(
+                    CALENDAR_THROUGH_2027_SHA256 if window_uses_2027 else CALENDAR_SHA256
                 ),
+                entry_expiry_et=str(entry_approval_expiry(today)),
                 entry_approval_id=approval or "",
                 entry_basis=entry_basis,
                 entry_horizon_exit=str(future[9]) if len(future) >= 10 and today in future else "",
@@ -317,7 +318,7 @@ class IbkrBroker:
             return PROJECTION_MANAGEMENT_ONLY
         if (
             for_entry
-            and receipt["source"] == SOURCE
+            and receipt["source"] in {SOURCE, SOURCE_THROUGH_2027}
             and entry_approval(now.astimezone(NEW_YORK).date()) is None
         ):
             return "calendar_fallback_entry_approval_expired"

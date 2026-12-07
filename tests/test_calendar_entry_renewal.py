@@ -9,7 +9,13 @@ from types import SimpleNamespace
 
 import pytest
 
-from insider_alerts.execution.calendar import NEW_YORK, bounds, calendar_dates, entry_approval
+from insider_alerts.execution.calendar import (
+    NEW_YORK,
+    bounds,
+    calendar_dates,
+    entry_approval,
+    has_published_hours,
+)
 from insider_alerts.execution.canary import AccountSnapshot, CanaryConfig, CycleResult
 from insider_alerts.execution.errors import IbkrExecutionError
 from tests.test_execution_calendar import (
@@ -26,7 +32,7 @@ def hours(day: date) -> str:
     parts = []
     for offset in range(7):
         current = day + timedelta(days=offset)
-        if current.year != 2026:
+        if not has_published_hours(current):
             break
         session = bounds(current)
         stamp = current.strftime("%Y%m%d")
@@ -61,7 +67,9 @@ def adapter_at(now: datetime, kind: str = "fallback"):
     ("2026-10-15T03:59:59+00:00", False),
     ("2026-10-15T04:00:00+00:00", True),
     ("2027-01-01T04:59:59+00:00", True),
-    ("2027-01-01T05:00:00+00:00", False),
+    ("2027-01-01T05:00:00+00:00", True),
+    ("2028-01-01T04:59:59+00:00", True),
+    ("2028-01-01T05:00:00+00:00", False),
 ])
 def test_explicit_approval_boundaries_are_new_york_dates(stamp: str, approved: bool) -> None:
     now = datetime.fromisoformat(stamp)
@@ -82,22 +90,41 @@ def test_renewal_admits_only_fresh_complete_calendar(kind: str) -> None:
 
 
 @pytest.mark.parametrize("kind", ["fallback", "native"])
-@pytest.mark.parametrize("day,allowed", [(17, True), (18, False), (24, False), (31, False)])
+@pytest.mark.parametrize("day,allowed", [(17, True), (20, False), (31, False)])
 def test_full_horizon_cannot_extend_into_unverified_year(
     kind: str, day: int, allowed: bool,
 ) -> None:
-    now = datetime(2026, 12, day, 14, 18, tzinfo=UTC)
+    now = datetime(2027, 12, day, 14, 18, tzinfo=UTC)
     adapter = adapter_at(now, kind)
     assert (adapter.calendar_gate(now, for_entry=True) is None) is allowed
     if allowed:
-        assert adapter.schedule_evidence["entry_horizon_exit"] == "2026-12-31"
+        assert adapter.schedule_evidence["entry_horizon_exit"] == "2027-12-31"
     else:
         assert adapter.calendar_gate(now, for_entry=True) == "calendar_entry_horizon_incomplete"
     assert adapter.session_bounds(now) == bounds(now.date())
 
 
+@pytest.mark.parametrize("kind", ["fallback", "native"])
+@pytest.mark.parametrize("day,exit_session", [(18, "2027-01-04"), (31, "2027-01-14")])
+def test_2026_entries_have_validated_cross_year_exit_dates(
+    kind: str, day: int, exit_session: str,
+) -> None:
+    now = datetime(2026, 12, day, 14, 18, tzinfo=UTC)
+    adapter = adapter_at(now, kind)
+    assert adapter.calendar_gate(now, for_entry=True) is None
+    assert adapter.schedule_evidence["entry_horizon_exit"] == exit_session
+
+
+def test_first_2027_entry_uses_explicit_fallback_renewal() -> None:
+    now = datetime(2027, 1, 4, 14, 18, tzinfo=UTC)
+    adapter = adapter_at(now)
+    assert adapter.calendar_gate(now, for_entry=True) is None
+    assert adapter.schedule_evidence["entry_approval_id"] == "renewal-2027-01-01"
+    assert adapter.schedule_evidence["entry_expiry_et"] == "2028-01-01"
+
+
 @pytest.mark.parametrize("kind", ["native", "fallback"])
-@pytest.mark.parametrize("day", [date(2026, 11, 27), date(2026, 12, 24)])
+@pytest.mark.parametrize("day", [date(2026, 11, 27), date(2026, 12, 24), date(2027, 11, 26)])
 def test_early_close_bounds_are_source_validated(day: date, kind: str) -> None:
     now = datetime.combine(day, time(12, 30), NEW_YORK)
     adapter = adapter_at(now, kind)

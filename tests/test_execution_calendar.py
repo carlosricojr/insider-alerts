@@ -11,11 +11,14 @@ from ib_async import RequestError
 
 from insider_alerts.execution.calendar import (
     CALENDAR_SHA256,
+    CALENDAR_THROUGH_2027_SHA256,
     NEW_YORK,
     PROJECTION_MANAGEMENT_ONLY,
     SOURCE,
+    SOURCE_THROUGH_2027,
     bounds,
     calendar_dates,
+    has_published_hours,
     validate_contract_hours,
     validate_future_projection_recovery,
     validate_native_schedule,
@@ -77,11 +80,11 @@ def test_range_and_tenth_session_exclude_labor_day() -> None:
     assert len(horizon) == 10
     assert date(2026, 9, 7) not in horizon
     assert horizon[-1] == date(2026, 9, 14)
-    assert len(CALENDAR_SHA256) == 64
+    assert CALENDAR_SHA256 == "6fc6fbbe0aa93763d6b09b76af36c221205fd8568f2da0041b1a1ac01a28a8d3"
     with pytest.raises(IbkrExecutionError, match="UNSUPPORTED_RANGE"):
-        calendar_dates(datetime(2027, 1, 1, 12, tzinfo=UTC), 120)
-    bounded = calendar_dates(datetime(2026, 12, 1, tzinfo=UTC), 120)
-    assert bounded[-1] == date(2026, 12, 31)
+        calendar_dates(datetime(2028, 1, 1, 12, tzinfo=UTC), 120)
+    bounded = calendar_dates(datetime(2027, 12, 1, tzinfo=UTC), 120)
+    assert bounded[-1] == date(2027, 12, 31)
     with pytest.raises(IbkrExecutionError, match="INVALID_REQUEST"):
         calendar_dates(NOW.replace(tzinfo=None), 120)
 
@@ -362,7 +365,7 @@ def test_buy_is_rechecked_after_contract_lookup(monkeypatch: pytest.MonkeyPatch)
 
 
 def test_valid_native_schedule_is_not_limited_by_fallback_year() -> None:
-    around = datetime(2027, 4, 15, 12, tzinfo=UTC)
+    around = datetime(2028, 4, 15, 12, tzinfo=UTC)
     rows = []
     for offset in range(-60, 46):
         day = around.date() + timedelta(days=offset)
@@ -405,16 +408,16 @@ def test_native_interior_gap_rejected_through_broker() -> None:
 
 
 def test_year_end_hours_preserve_bounded_management_only() -> None:
-    now = datetime(2026, 12, 31, 15, tzinfo=UTC)
-    hours = "20261231:0930-20261231:1600;20270101:CLOSED;20270102:CLOSED"
+    now = datetime(2027, 12, 31, 15, tzinfo=UTC)
+    hours = "20271231:0930-20271231:1600;20280101:CLOSED;20280102:CLOSED"
     value = broker(FakeIb([], hours))
     dates = asyncio.run(value.sessions(around=now, count=120))
-    assert dates[-1] == date(2026, 12, 31)
+    assert dates[-1] == date(2027, 12, 31)
     assert value.calendar_gate(now) is None
     assert value.calendar_gate(now, for_entry=True) == "calendar_entry_horizon_incomplete"
-    assert value.schedule_evidence["unvalidated_future_dates"] == "2027-01-01,2027-01-02"
-    assert value.schedule_evidence["hours_last_date"] == "2026-12-31"
-    bad = broker(FakeIb([], hours.replace("20261231:1600", "20261231:1300")))
+    assert value.schedule_evidence["unvalidated_future_dates"] == "2028-01-01,2028-01-02"
+    assert value.schedule_evidence["hours_last_date"] == "2027-12-31"
+    bad = broker(FakeIb([], hours.replace("20271231:1600", "20271231:1300")))
     with pytest.raises(IbkrExecutionError, match="DISAGREEMENT"):
         asyncio.run(bad.sessions(around=now, count=120))
 
@@ -422,7 +425,7 @@ def test_year_end_hours_preserve_bounded_management_only() -> None:
 def schedule_for_dates(days: list[date]) -> SimpleNamespace:
     rows = []
     for day in days:
-        if day.year == 2026:
+        if has_published_hours(day):
             session = bounds(day)
             assert session is not None
             opening, closing = session
@@ -444,7 +447,7 @@ def open_dates(start: date, end: date) -> list[date]:
         day
         for offset in range((end - start).days + 1)
         if (day := start + timedelta(days=offset)).weekday() < 5
-        and (day.year != 2026 or bounds(day) is not None)
+        and (not has_published_hours(day) or bounds(day) is not None)
     ]
 
 
@@ -523,7 +526,7 @@ def test_native_horizon_minimums_use_only_bounded_dates(
     past: int, future: int, passes: bool
 ) -> None:
     # Outside the published calendar year, isolate the unchanged minimum-count gates.
-    around = datetime(2027, 4, 15, 12, tzinfo=UTC)
+    around = datetime(2028, 4, 15, 12, tzinfo=UTC)
     end = around.date() + timedelta(days=45)
     start = end - timedelta(days=119)
     before = open_dates(start, around.date() - timedelta(days=1))[:past]
@@ -717,7 +720,7 @@ def test_each_allowlisted_future_projection_recovers_independently(kind: str) ->
 @pytest.mark.parametrize("armed,around", [
     (False, PROJECTION_NOW),
     (True, datetime(2026, 9, 30, 18, tzinfo=UTC)),
-    (True, datetime(2027, 1, 1, 18, tzinfo=UTC)),
+    (True, datetime(2028, 1, 1, 18, tzinfo=UTC)),
     (True, datetime(2026, 11, 26, 18, tzinfo=UTC)),
     (True, datetime(2026, 11, 27, 18, tzinfo=UTC)),
 ])
@@ -738,18 +741,27 @@ def test_projection_recovery_authorization_and_date_boundaries(
     assert fake.RaiseRequestErrors is False
 
 
-def test_december_projection_caps_known_year_without_inventing_2027_holidays() -> None:
-    around = datetime(2026, 12, 1, 18, tzinfo=UTC)
-    response = projected_schedule(around, (date(2026, 12, 24), date(2026, 12, 25)))
-    assert any(row.refDate.startswith("2027") for row in response.sessions)
-    hours = "20261201:0930-20261201:1600;20261202:0930-20261202:1600"
+def test_december_projection_with_four_observed_cross_year_contradictions() -> None:
+    around = datetime(2026, 12, 7, 18, tzinfo=UTC)
+    projected = (date(2026, 12, 24), date(2026, 12, 25), date(2027, 1, 1), date(2027, 1, 18))
+    response = projected_schedule(around, projected)
+    hours = "20261207:0930-20261207:1600;20261208:0930-20261208:1600"
     value = broker(FakeIb(response, hours))
     days = asyncio.run(value.sessions(around=around, count=120))
     assert days == calendar_dates(around, 120)
-    assert days[-1] == date(2026, 12, 31)
-    assert date(2026, 12, 25) not in days
-    assert value.schedule_evidence["native_rejected_future_dates"] == "2026-12-24,2026-12-25"
+    assert days[-1] == date(2027, 1, 21)
+    assert all(day not in days for day in projected[1:])
+    assert value.schedule_evidence["native_rejected_future_dates"] == ",".join(map(str, projected))
+    assert value.schedule_evidence["source"] == SOURCE_THROUGH_2027
+    assert value.schedule_evidence["calendar_sha256"] == CALENDAR_THROUGH_2027_SHA256
     assert value.calendar_gate(around, for_entry=True) is None
+
+
+def test_2027_projection_cannot_override_a_current_holiday() -> None:
+    now = datetime(2027, 1, 1, 15, tzinfo=UTC)
+    response = projected_schedule(now, (date(2027, 1, 1),))
+    with pytest.raises(IbkrExecutionError, match="CALENDAR_PROJECTION_RECOVERY_NOT_ELIGIBLE"):
+        validate_future_projection_recovery(response, now, 120)
 
 
 @pytest.mark.parametrize("mode", [

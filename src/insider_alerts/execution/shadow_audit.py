@@ -17,7 +17,7 @@ from typing import Any
 
 import rfc8785
 
-from insider_alerts.execution.calendar import CALENDAR_SHA256, bounds
+from insider_alerts.execution.calendar import CALENDAR_SHA256, CALENDAR_THROUGH_2027_SHA256, bounds
 from insider_alerts.execution.errors import IbkrExecutionError
 
 
@@ -68,11 +68,12 @@ def build_report(ledger: Path, observed_at: datetime) -> dict[str, Any]:
         }
         for row in rows
     ]
+    uses_2027 = any(str(row["exit_session"]).startswith("2027-") for row in rows)
     return {
         "schema_version": 1,
         "scope": "operational_ghost_only_not_confirmatory",
         "observed_at_utc": observed_at.astimezone(UTC).isoformat(),
-        "calendar_sha256": CALENDAR_SHA256,
+        "calendar_sha256": CALENDAR_THROUGH_2027_SHA256 if uses_2027 else CALENDAR_SHA256,
         "summary": summary(rows),
         "annotations": annotations,
     }
