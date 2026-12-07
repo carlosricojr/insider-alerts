@@ -203,6 +203,32 @@ def test_shadow_history_timeout_identifies_the_step(
     assert broker.entry_calls == entries_before
 
 
+def test_slow_approval_read_is_distinct_from_stage_where_cancellation_arrives(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime(2026, 1, 5, 14, 18, 30, tzinfo=UTC)
+    runner, broker = _runner(tmp_path, monkeypatch, now)
+
+    def slow_approval_read(*args: object, **kwargs: object):
+        time.sleep(0.04)
+        return [_signal(now)]
+
+    async def history_yield(*args: object, **kwargs: object) -> None:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(module, "load_delivered_signals", slow_approval_read)
+    monkeypatch.setattr(broker, "daily_bars", history_yield)
+    monkeypatch.setattr(module, "LIVE_AUXILIARY_BUDGET_SECONDS", 0.01)
+
+    with pytest.raises(
+        IbkrExecutionError,
+        match=r"stage=candidate_history; deadline_path=asyncio.*slowest_stage=read_approvals;",
+    ):
+        asyncio.run(runner.cycle(now))
+
+    assert broker.entry_calls == 0
+
+
 @pytest.mark.parametrize("change", ["positions", "orders", "valuations"])
 def test_entry_requires_fresh_stable_management_state_not_stable_valuation(
     tmp_path: Path, monkeypatch: pytest.MonkeyPatch, change: str,
