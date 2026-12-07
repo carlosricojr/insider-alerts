@@ -110,7 +110,10 @@ def test_stalled_auxiliary_is_bounded_canceled_and_disconnected(
     monkeypatch.setattr(broker, "disconnect", lambda: events.append("disconnected"))
     monkeypatch.setattr(module, "LIVE_AUXILIARY_BUDGET_SECONDS", 0.02)
 
-    with pytest.raises(IbkrExecutionError, match="AUXILIARY_BUDGET_EXCEEDED"):
+    with pytest.raises(
+        IbkrExecutionError,
+        match=r"AUXILIARY_BUDGET_EXCEEDED.*stage=candidate_history; deadline_path=asyncio",
+    ):
         asyncio.run(runner.cycle(now, disconnect_after=False))
 
     assert events == ["management", "history", "canceled", "disconnected"]
@@ -119,6 +122,7 @@ def test_stalled_auxiliary_is_bounded_canceled_and_disconnected(
     metadata = _metadata(runner)
     assert metadata["cycle_phase"] == "auxiliary"
     assert metadata.get("last_cycle_success_utc") is None
+    assert "elapsed_ms=" in metadata["last_cycle_error"]
     assert metadata["last_live_management_success_utc"]
 
 
@@ -165,12 +169,38 @@ def test_synchronous_auxiliary_overrun_finishes_then_blocks_entries(
     monkeypatch.setattr(runner, "_settle_shadow", slow_synchronous_storage)
     monkeypatch.setattr(broker, "disconnect", lambda: disconnected.append(True))
     monkeypatch.setattr(module, "LIVE_AUXILIARY_BUDGET_SECONDS", 0.01)
-    with pytest.raises(IbkrExecutionError, match="AUXILIARY_BUDGET_EXCEEDED"):
+    with pytest.raises(
+        IbkrExecutionError,
+        match=r"AUXILIARY_BUDGET_EXCEEDED.*stage=shadow_settlement; deadline_path=wall_clock",
+    ):
         asyncio.run(runner.cycle(now, disconnect_after=False))
     assert broker.entry_calls == 0
     assert disconnected == [True]
     assert runner.store.rows()[0]["live_state"] == "queued"
     assert _metadata(runner).get("last_cycle_success_utc") is None
+
+
+def test_shadow_history_timeout_identifies_the_step(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime(2026, 1, 5, 14, 18, 30, tzinfo=UTC)
+    runner, broker = _runner(tmp_path, monkeypatch, now)
+    asyncio.run(runner.cycle(now))
+    entries_before = broker.entry_calls
+
+    async def stalled_history(*args: object, **kwargs: object) -> None:
+        await asyncio.Event().wait()
+
+    monkeypatch.setattr(broker, "daily_bars", stalled_history)
+    monkeypatch.setattr(module, "LIVE_AUXILIARY_BUDGET_SECONDS", 0.02)
+
+    with pytest.raises(
+        IbkrExecutionError,
+        match=r"AUXILIARY_BUDGET_EXCEEDED.*stage=shadow_history; deadline_path=asyncio",
+    ):
+        asyncio.run(runner.cycle(now + timedelta(days=1)))
+
+    assert broker.entry_calls == entries_before
 
 
 @pytest.mark.parametrize("change", ["positions", "orders", "valuations"])

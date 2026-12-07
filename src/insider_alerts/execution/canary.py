@@ -546,6 +546,7 @@ class CanaryRunner:
         self.runtime_fingerprint = runtime_source_fingerprint()
         self._last_source_check_monotonic = 0.0
         self._source_changed = False
+        self._auxiliary_stage = "idle"
 
     def source_revision_changed(self) -> bool:
         checked_at = monotonic()
@@ -647,7 +648,9 @@ class CanaryRunner:
     ) -> CycleResult:
         """Bound cancellable live auxiliary work; never reuse a canceled SDK session."""
         async def collect() -> CycleResult:
+            self._auxiliary_stage = "discovery"
             result = await self._discover(activation, sessions, now)
+            self._auxiliary_stage = "shadow_settlement"
             opened, closed = await self._settle_shadow(sessions, now)
             return CycleResult(**{
                 **asdict(result), "shadow_opened": opened, "shadow_closed": closed,
@@ -656,20 +659,29 @@ class CanaryRunner:
         if not self.config.live_armed:
             return await collect()
         completed = False
-        deadline = monotonic() + LIVE_AUXILIARY_BUDGET_SECONDS
+        started = monotonic()
+        deadline = started + LIVE_AUXILIARY_BUDGET_SECONDS
         budget = asyncio.timeout(LIVE_AUXILIARY_BUDGET_SECONDS)
+
+        def deadline_error(path: str) -> IbkrExecutionError:
+            elapsed_ms = round((monotonic() - started) * 1000)
+            return IbkrExecutionError(
+                f"{_AUXILIARY_BUDGET_ERROR}; stage={self._auxiliary_stage}; "
+                f"deadline_path={path}; elapsed_ms={elapsed_ms}"
+            )
+
         try:
             async with budget:
                 result = await collect()
                 # A synchronous write may finish after the deadline without
                 # yielding to asyncio's cancellation callback. Still forbid buys.
                 if monotonic() >= deadline:
-                    raise IbkrExecutionError(_AUXILIARY_BUDGET_ERROR)
+                    raise deadline_error("wall_clock")
                 completed = True
                 return result
         except TimeoutError as exc:
             if budget.expired():
-                raise IbkrExecutionError(_AUXILIARY_BUDGET_ERROR) from exc
+                raise deadline_error("asyncio") from exc
             raise
         finally:
             if not completed:
@@ -683,16 +695,19 @@ class CanaryRunner:
         sessions: Sequence[date],
         now: datetime,
     ) -> CycleResult:
+        self._auxiliary_stage = "read_approvals"
         signals = load_delivered_signals(
             self.config.source_db,
             start_date=activation.astimezone(NEW_YORK).date(),
         )
         detected = eligible_count = rejected = 0
         for signal in signals:
+            self._auxiliary_stage = "candidate_lookup"
             if signal.signal_at < activation or self.store.has_candidate(signal.packet_id):
                 continue
             detected += 1
             qualification_error: str | None = None
+            self._auxiliary_stage = "candidate_history"
             try:
                 bars = await self.broker.daily_bars(signal.symbol)
             except ContractQualificationError as exc:
@@ -704,6 +719,7 @@ class CanaryRunner:
                 )
                 qualification_error = str(exc)
             else:
+                self._auxiliary_stage = "evaluate_candidate"
                 ok, reason, prior_close, median_dv = eligibility(self.config, signal, bars)
             target_session = (
                 entry_session(self.config, signal.signal_at, sessions, now=now) if ok else None
@@ -722,6 +738,7 @@ class CanaryRunner:
             rank = (
                 deterministic_rank(self.config, signal, target_session) if target_session else None
             )
+            self._auxiliary_stage = "write_candidate"
             self.store.insert_candidate(
                 signal,
                 session=target_session,
@@ -758,11 +775,13 @@ class CanaryRunner:
         """
 
         opened = closed = 0
+        self._auxiliary_stage = "shadow_ledger"
         rows = self.store.rows("shadow_state IN ('queued','open')")
         by_session: dict[str, list[sqlite3.Row]] = {}
         for row in rows:
             by_session.setdefault(str(row["entry_session"]), []).append(row)
         for session_text, candidates in by_session.items():
+            self._auxiliary_stage = "shadow_ledger"
             session = date.fromisoformat(session_text)
             if session >= now.astimezone(NEW_YORK).date():
                 continue
@@ -784,6 +803,7 @@ class CanaryRunner:
             for row in unique_queued[capacity:]:
                 self.store.update(str(row["packet_id"]), shadow_state="capacity_suppressed")
             for row in selected:
+                self._auxiliary_stage = "shadow_ledger"
                 symbol = str(row["symbol"])
                 overlapping = self.store.rows(
                     "symbol=? AND shadow_state='open' AND packet_id<>?",
@@ -792,7 +812,9 @@ class CanaryRunner:
                 if row["shadow_state"] == "queued" and overlapping:
                     self.store.update(str(row["packet_id"]), shadow_state="overlap_suppressed")
                     continue
+                self._auxiliary_stage = "shadow_history"
                 bars = await self.broker.daily_bars(symbol)
+                self._auxiliary_stage = "evaluate_shadow"
                 completed = [
                     bar for bar in bars if bar.trade_date < now.astimezone(NEW_YORK).date()
                 ]
@@ -801,6 +823,7 @@ class CanaryRunner:
                     continue
                 if row["shadow_state"] == "queued":
                     opened += 1
+                self._auxiliary_stage = "write_shadow"
                 if evaluation.exit_bar is None:
                     self.store.update(str(row["packet_id"]), shadow_state="open")
                     continue
