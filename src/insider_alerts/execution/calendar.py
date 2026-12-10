@@ -24,6 +24,7 @@ ENTRY_RENEWAL_START = date(2026, 10, 15)
 FALLBACK_ENTRY_EXPIRY = date(2027, 1, 1)
 ENTRY_HORIZON_LIMIT = date(2026, 12, 31)
 PROJECTION_MANAGEMENT_ONLY = "calendar_future_projection_management_only"
+_EXTENDED_HOURS_ROLLOUT = date(2026, 12, 6)
 
 
 def entry_approval(day: date) -> str | None:
@@ -95,11 +96,41 @@ def calendar_dates(around: datetime, count: int) -> list[date]:
     return [day for offset in range(count) if bounds(day := start + timedelta(days=offset))]
 
 
-def validate_contract_hours(details: Any, contract: Any, around: datetime) -> dict[str, str]:
+def _copied_extended_hours_date(
+    rows: list[str], trading_hours: str, required_through: date, latest: date,
+) -> date | None:
+    """Identify the documented 23-hour tail copied from the same contract details."""
+    if len(rows) < 2 or not 0 < len(trading_hours) <= 4096:
+        return None
+    extended = rows[-1]
+    match = re.fullmatch(r"([0-9]{8}):2100-([0-9]{8}):2000", extended)
+    trading_rows = trading_hours.split(";")
+    if (
+        match is None
+        or not rows[-2].startswith(f"{match[1]}:")
+        or trading_rows[-1] != extended
+        or trading_rows.count(extended) != 1
+    ):
+        return None
+    start = datetime.strptime(match[1], "%Y%m%d").date()
+    end = datetime.strptime(match[2], "%Y%m%d").date()
+    if (
+        not required_through < start < end <= latest
+        or end != start + timedelta(days=1)
+        or any(bounds(day) is None or day in EARLY_CLOSES for day in (start, end))
+    ):
+        return None
+    return start
+
+
+def validate_contract_hours(
+    details: Any, contract: Any, around: datetime, *, allow_extended_hours_tail: bool = False,
+) -> dict[str, str]:
     """Accept a fresh request's exact SPY RTH agreement, including closed dates.
 
     Missing dates are unknown, not closed. Broker identity, timezone, duplicate dates,
-    multi-interval sessions, and today's/next-session coverage are all fail-closed.
+    multi-interval sessions, and today's/next-session coverage are fail-closed.
+    A complete native projection recovery may classify one known trailing record.
     """
     if not isinstance(details, list) or len(details) != 1:
         raise IbkrExecutionError("CALENDAR_CONTRACT_DETAILS_UNAVAILABLE")
@@ -126,8 +157,32 @@ def validate_contract_hours(details: Any, contract: Any, around: datetime) -> di
     coverage_end = date(2026, 12, 31)
     if today.year != 2026:
         raise IbkrExecutionError("CALENDAR_UNSUPPORTED_YEAR")
+    next_open = today
+    while next_open <= coverage_end and bounds(next_open) is None:
+        next_open += timedelta(days=1)
+    # On an open day require the following open date too, not just today's stale hours.
+    if next_open == today:
+        next_open += timedelta(days=1)
+        while next_open <= coverage_end and bounds(next_open) is None:
+            next_open += timedelta(days=1)
+    next_open = min(next_open, coverage_end)
+    required = {today + timedelta(days=i) for i in range((next_open - today).days + 1)}
+    trading_hours = getattr(item, "tradingHours", None)
+    rows = text.split(";")
+    extended_row = ""
     try:
-        for entry in text.split(";"):
+        extended_date = None
+        if (
+            allow_extended_hours_tail
+            and today >= _EXTENDED_HOURS_ROLLOUT
+            and isinstance(trading_hours, str)
+        ):
+            extended_date = _copied_extended_hours_date(
+                rows, trading_hours, next_open, min(coverage_end, today + timedelta(days=14)),
+            )
+            if extended_date is not None:
+                extended_row = rows.pop()
+        for entry in rows:
             if re.fullmatch(r"\d{8}:(?:CLOSED|\d{4}-\d{8}:\d{4})", entry, re.ASCII) is None:
                 raise ValueError("invalid hours syntax")
             day_text, hours = entry.split(":", 1)
@@ -152,27 +207,27 @@ def validate_contract_hours(details: Any, contract: Any, around: datetime) -> di
             if actual_bounds != bounds(day):
                 raise IbkrExecutionError(f"CALENDAR_BROKER_HOURS_DISAGREEMENT:{day}")
             observed[day] = actual_bounds
+        if extended_date is not None and (
+            observed.get(extended_date) is None or max(all_days) != extended_date
+        ):
+            raise ValueError("extended row must follow the final regular session")
     except (ValueError, TypeError) as exc:
         raise IbkrExecutionError("CALENDAR_MALFORMED_LIQUID_HOURS") from exc
-    next_open = today
-    while next_open <= coverage_end and bounds(next_open) is None:
-        next_open += timedelta(days=1)
-    # On an open day require the following open date too, not just today's stale hours.
-    if next_open == today:
-        next_open += timedelta(days=1)
-        while next_open <= coverage_end and bounds(next_open) is None:
-            next_open += timedelta(days=1)
-    next_open = min(next_open, coverage_end)
-    required = {today + timedelta(days=i) for i in range((next_open - today).days + 1)}
     if not required.issubset(observed):
         raise IbkrExecutionError("CALENDAR_BROKER_HOURS_STALE_OR_INCOMPLETE")
-    return {
+    receipt = {
         "hours_sha256": hashlib.sha256(text.encode()).hexdigest(),
         "hours_first_date": str(min(observed)),
         "hours_last_date": str(max(observed)),
         "validated_at_utc": around.astimezone(UTC).isoformat(),
         "unvalidated_future_dates": ",".join(unvalidated),
     }
+    if extended_row and isinstance(trading_hours, str):
+        receipt.update(
+            extended_trading_hours_row=extended_row,
+            trading_hours_sha256=hashlib.sha256(trading_hours.encode()).hexdigest(),
+        )
+    return receipt
 
 
 def parse_native_schedule(schedule: Any) -> list[tuple[date, datetime, datetime]]:

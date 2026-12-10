@@ -230,13 +230,19 @@ class IbkrBroker:
                 details = await asyncio.wait_for(
                     self.ib.reqContractDetailsAsync(contract), _SCHEDULE_TIMEOUT_SECONDS
                 )
-                receipt = validate_contract_hours(details, contract, around)
+                receipt = validate_contract_hours(
+                    details, contract, around,
+                    allow_extended_hours_tail=bool(projection_receipt)
+                    and "native_missing_future_dates" not in projection_receipt,
+                )
                 receipt.update(projection_receipt)
                 today_bounds = bounds(today)
                 entry_basis = projection_receipt.get(
                     "entry_basis",
                     "projection_rejected" if projection_receipt else "fallback_unavailable",
                 )
+                if "extended_trading_hours_row" in receipt:
+                    entry_basis = PROJECTION_MANAGEMENT_ONLY
             else:
                 expected = native_dates
                 start = end - timedelta(days=count - 1)

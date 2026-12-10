@@ -1,6 +1,7 @@
 from __future__ import annotations
 
 import asyncio
+import hashlib
 from dataclasses import replace
 from datetime import UTC, date, datetime, timedelta
 from pathlib import Path
@@ -172,9 +173,10 @@ def test_native_rejects_contradictions_incomplete_and_duplicate() -> None:
 class FakeIb:
     RaiseRequestErrors = False
 
-    def __init__(self, response: object, hours: str = HOURS) -> None:
+    def __init__(self, response: object, hours: str = HOURS, *, trading_hours: str = "") -> None:
         self.response = response
         self.hours = hours
+        self.trading_hours = trading_hours
         self.details_requested = 0
         self.connected = True
 
@@ -192,7 +194,9 @@ class FakeIb:
 
     async def reqContractDetailsAsync(self, *args: object) -> object:
         self.details_requested += 1
-        return details(self.hours)
+        result = details(self.hours)
+        result[0].tradingHours = self.trading_hours
+        return result
 
 
 def broker(fake: FakeIb, *, armed: bool = True) -> IbkrBroker:
@@ -671,6 +675,155 @@ def projected_schedule(
     return response
 
 
+MIXED_HOURS_NOW = datetime(2026, 12, 10, 13, 30, tzinfo=NEW_YORK)
+DECEMBER_REGULAR_HOURS = (
+    "20261210:0930-20261210:1600;20261211:0930-20261211:1600;"
+    "20261212:CLOSED;20261213:CLOSED;20261214:0930-20261214:1600;"
+    "20261215:0930-20261215:1600"
+)
+COPIED_EXTENDED_ROW = "20261215:2100-20261216:2000"
+MIXED_LIQUID_HOURS = f"{DECEMBER_REGULAR_HOURS};{COPIED_EXTENDED_ROW}"
+DECEMBER_TRADING_HOURS = (
+    "20261209:2100-20261210:2000;20261210:2100-20261211:2000;20261212:CLOSED;"
+    f"20261213:2100-20261214:2000;20261214:2100-20261215:2000;{COPIED_EXTENDED_ROW}"
+)
+
+
+def december_projected_schedule(now: datetime = MIXED_HOURS_NOW) -> SimpleNamespace:
+    return projected_schedule(now, (date(2026, 12, 24), date(2026, 12, 25)))
+
+
+def test_copied_extended_hours_restore_only_management() -> None:
+    clean = broker(FakeIb(december_projected_schedule(), DECEMBER_REGULAR_HOURS))
+    asyncio.run(clean.sessions(around=MIXED_HOURS_NOW, count=120))
+    assert clean.calendar_gate(MIXED_HOURS_NOW, for_entry=True) is None
+
+    fake = FakeIb(
+        december_projected_schedule(), MIXED_LIQUID_HOURS, trading_hours=DECEMBER_TRADING_HOURS,
+    )
+    value = broker(fake)
+    assert asyncio.run(value.sessions(around=MIXED_HOURS_NOW, count=120)) == calendar_dates(
+        MIXED_HOURS_NOW, 120,
+    )
+    assert value.calendar_gate(MIXED_HOURS_NOW, for_entry=True) == PROJECTION_MANAGEMENT_ONLY
+    assert value.session_bounds(MIXED_HOURS_NOW) == bounds(MIXED_HOURS_NOW.date())
+    receipt = value.schedule_evidence
+    assert receipt["entry_horizon_exit"] == receipt["entry_approval_id"] == ""
+    assert receipt["extended_trading_hours_row"] == COPIED_EXTENDED_ROW
+    assert receipt["hours_last_date"] == "2026-12-15"
+    assert receipt["hours_sha256"] == hashlib.sha256(MIXED_LIQUID_HOURS.encode()).hexdigest()
+    assert receipt["trading_hours_sha256"] == hashlib.sha256(
+        DECEMBER_TRADING_HOURS.encode(),
+    ).hexdigest()
+
+
+@pytest.mark.parametrize(
+    "liquid,trading",
+    [
+        (MIXED_LIQUID_HOURS, ""),
+        (MIXED_LIQUID_HOURS, DECEMBER_TRADING_HOURS + ";20261217:CLOSED"),
+        (MIXED_LIQUID_HOURS, DECEMBER_TRADING_HOURS + ";" + COPIED_EXTENDED_ROW),
+        (MIXED_LIQUID_HOURS, DECEMBER_TRADING_HOURS.replace(":2000", ":1959")),
+        (MIXED_LIQUID_HOURS + ";" + COPIED_EXTENDED_ROW, DECEMBER_TRADING_HOURS),
+        (COPIED_EXTENDED_ROW + ";" + DECEMBER_REGULAR_HOURS, DECEMBER_TRADING_HOURS),
+        (MIXED_LIQUID_HOURS.replace("20261210:0930", "20261210:0931"), DECEMBER_TRADING_HOURS),
+        (
+            MIXED_LIQUID_HOURS.replace("20261211:0930-20261211:1600;", ""),
+            DECEMBER_TRADING_HOURS,
+        ),
+        (
+            "20261210:0930-20261210:1600;20261211:0930-20261211:1600;"
+            "20261211:2100-20261212:2000",
+            "20261211:2100-20261212:2000",
+        ),
+        (
+            MIXED_LIQUID_HOURS.replace("20261216:2000", "20261217:2000"),
+            DECEMBER_TRADING_HOURS.replace("20261216:2000", "20261217:2000"),
+        ),
+        (
+            MIXED_LIQUID_HOURS.replace(
+                "20261215:0930", "20261216:0930-20261216:1600;20261215:0930",
+            ),
+            DECEMBER_TRADING_HOURS,
+        ),
+    ],
+)
+def test_copied_extended_hours_reject_near_misses(liquid: str, trading: str) -> None:
+    value = broker(FakeIb(december_projected_schedule(), liquid, trading_hours=trading))
+    with pytest.raises(IbkrExecutionError):
+        asyncio.run(value.sessions(around=MIXED_HOURS_NOW, count=120))
+    assert value.schedule_evidence == {}
+    assert value.session_bounds(MIXED_HOURS_NOW) is None
+
+
+def test_mixed_hours_unavailable_feed_still_fails_closed() -> None:
+    value = broker(FakeIb([], MIXED_LIQUID_HOURS, trading_hours=DECEMBER_TRADING_HOURS))
+    with pytest.raises(IbkrExecutionError, match="CALENDAR_MALFORMED_LIQUID_HOURS"):
+        asyncio.run(value.sessions(around=MIXED_HOURS_NOW, count=120))
+    assert value.schedule_evidence == {}
+
+
+def test_mixed_hours_requires_complete_native_projection_coverage() -> None:
+    response = december_projected_schedule()
+    for row in response.sessions:
+        if row.refDate == "20261215":
+            row.endDateTime = "20261215-13:00:00"
+    response.sessions = [row for row in response.sessions if row.refDate != "20261216"]
+    receipt = validate_future_projection_recovery(response, MIXED_HOURS_NOW, 120)
+    assert receipt["native_missing_future_dates"] == "2026-12-16"
+    value = broker(FakeIb(response, MIXED_LIQUID_HOURS, trading_hours=DECEMBER_TRADING_HOURS))
+    with pytest.raises(IbkrExecutionError, match="CALENDAR_MALFORMED_LIQUID_HOURS"):
+        asyncio.run(value.sessions(around=MIXED_HOURS_NOW, count=120))
+
+
+def test_mixed_hours_never_validates_an_unpublished_year() -> None:
+    now = datetime(2026, 12, 29, 13, 30, tzinfo=NEW_YORK)
+    extra = "20261231:2100-20270101:2000"
+    data = details(
+        "20261229:0930-20261229:1600;20261230:0930-20261230:1600;"
+        f"20261231:0930-20261231:1600;{extra}",
+    )
+    data[0].tradingHours = extra
+    with pytest.raises(IbkrExecutionError, match="CALENDAR_MALFORMED_LIQUID_HOURS"):
+        validate_contract_hours(data, CONTRACT, now, allow_extended_hours_tail=True)
+
+
+@pytest.mark.parametrize(
+    "now,regular,extra",
+    [
+        (
+            MIXED_HOURS_NOW.replace(day=4),
+            "20261204:0930-20261204:1600;20261205:CLOSED;20261206:CLOSED;"
+            "20261207:0930-20261207:1600;20261208:0930-20261208:1600",
+            "20261208:2100-20261209:2000",
+        ),
+        (MIXED_HOURS_NOW.replace(day=14), DECEMBER_REGULAR_HOURS, COPIED_EXTENDED_ROW),
+        (
+            MIXED_HOURS_NOW.replace(day=21),
+            "20261221:0930-20261221:1600;20261222:0930-20261222:1600;"
+            "20261223:0930-20261223:1600",
+            "20261223:2100-20261224:2000",
+        ),
+    ],
+    ids=("before_ibkr_rollout", "required_corroboration_date", "ends_on_early_close"),
+)
+def test_mixed_hours_limits_recovery_by_date(now: datetime, regular: str, extra: str) -> None:
+    data = details(f"{regular};{extra}")
+    data[0].tradingHours = extra
+    with pytest.raises(IbkrExecutionError, match="CALENDAR_MALFORMED_LIQUID_HOURS"):
+        validate_contract_hours(data, CONTRACT, now, allow_extended_hours_tail=True)
+
+
+def test_copied_extended_hours_does_not_cover_missing_weekend_dates() -> None:
+    now = MIXED_HOURS_NOW + timedelta(days=2)
+    hours = MIXED_LIQUID_HOURS.replace("20261213:CLOSED;", "")
+    value = broker(FakeIb(
+        december_projected_schedule(now), hours, trading_hours=DECEMBER_TRADING_HOURS,
+    ))
+    with pytest.raises(IbkrExecutionError, match="CALENDAR_BROKER_HOURS_STALE_OR_INCOMPLETE"):
+        asyncio.run(value.sessions(around=now, count=120))
+
+
 def test_future_projection_uses_verified_management_fallback_only() -> None:
     response = projected_schedule()
     with pytest.raises(IbkrExecutionError, match="DISAGREEMENT"):
@@ -966,14 +1119,25 @@ def test_shifted_projection_blocks_direct_buy_at_adapter(monkeypatch: pytest.Mon
         asyncio.run(value.submit_market_on_open("TEST", 10, "IA-E07-TEST-ENTRY"))
 
 
-@pytest.mark.parametrize("shifted", [False, True])
+@pytest.mark.parametrize("scenario", ["legacy", "shifted", "extended_hours"])
 def test_projection_recovery_full_cycle_keeps_protection_and_submits_overdue_exit(
-    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, shifted: bool,
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, scenario: str,
 ) -> None:
     from insider_alerts.execution.canary import AccountSnapshot, BrokerOrder, broker_token
     from tests.test_execution_canary_adversarial import _runner, _signal
 
-    now = datetime(2026, 11, 23, 10, tzinfo=NEW_YORK) if shifted else PROJECTION_NOW
+    if scenario == "extended_hours":
+        now = MIXED_HOURS_NOW
+        fake = FakeIb(
+            december_projected_schedule(), MIXED_LIQUID_HOURS, trading_hours=DECEMBER_TRADING_HOURS,
+        )
+    elif scenario == "shifted":
+        now = datetime(2026, 11, 23, 10, tzinfo=NEW_YORK)
+        fake = FakeIb(shifted_december_schedule(now), NOVEMBER_HOURS)
+    else:
+        now = PROJECTION_NOW
+        fake = FakeIb(projected_schedule(), PROJECTION_HOURS)
+    management_only = scenario != "legacy"
     runner, live_broker = _runner(tmp_path, monkeypatch, now)
     token = broker_token("crash-test-packet")
     runner.store.insert_candidate(
@@ -986,7 +1150,7 @@ def test_projection_recovery_full_cycle_keeps_protection_and_submits_overdue_exi
         live_entry_commission=0.35, live_exit_session="2026-10-13",
         oca_group=f"IA-E07-{token}-EXIT", target_order_id=201, stop_order_id=202,
     )
-    if shifted:
+    if management_only:
         runner.store.insert_candidate(
             replace(_signal(now), packet_id="expired-queued-packet"), session=date(2026, 11, 20),
             rank="old", is_eligible=True, reason="eligible", prior_close=10,
@@ -997,8 +1161,7 @@ def test_projection_recovery_full_cycle_keeps_protection_and_submits_overdue_exi
         BrokerOrder(201, f"IA-E07-{token}-TARGET", "TEST", "target", "Submitted", 0, 20, 0),
         BrokerOrder(202, f"IA-E07-{token}-STOP", "TEST", "stop", "Submitted", 0, 20, 0),
     ]
-    adapter = broker(FakeIb(shifted_december_schedule(now), NOVEMBER_HOURS) if shifted
-                     else FakeIb(projected_schedule(), PROJECTION_HOURS))
+    adapter = broker(fake)
 
     async def sessions(*, around: datetime, count: int = 90) -> list[date]:
         result = await adapter.sessions(around=around, count=count)
@@ -1012,7 +1175,7 @@ def test_projection_recovery_full_cycle_keeps_protection_and_submits_overdue_exi
     monkeypatch.setattr(live_broker, "calendar_gate", adapter.calendar_gate, raising=False)
     monkeypatch.setattr(live_broker, "session_bounds", adapter.session_bounds)
     monkeypatch.setattr(runner, "_submit_due_entries", forbidden_entries)
-    if shifted:
+    if management_only:
         monkeypatch.setattr(runner, "_submit_live_entries", forbidden_entries)
     auxiliary_calls = []
     run_auxiliary = runner._run_auxiliary
@@ -1025,7 +1188,11 @@ def test_projection_recovery_full_cycle_keeps_protection_and_submits_overdue_exi
 
     monkeypatch.setattr(runner, "_run_auxiliary", record_auxiliary)
     result = asyncio.run(runner.cycle(now))
-    gate = PROJECTION_MANAGEMENT_ONLY if shifted else "calendar_fallback_entry_approval_expired"
+    gate = (
+        PROJECTION_MANAGEMENT_ONLY
+        if management_only
+        else "calendar_fallback_entry_approval_expired"
+    )
     assert result.live_gate == f"{gate};time_exits=1"
     assert auxiliary_calls == [1]
     assert live_broker.market_exits == [("TEST", 20, f"IA-E07-{token}-EXIT")]
@@ -1035,6 +1202,6 @@ def test_projection_recovery_full_cycle_keeps_protection_and_submits_overdue_exi
     assert row["live_state"] == "closing"
     assert row["timed_exit_order_id"] == 204
     assert row["live_exit_session"] == "2026-10-13"
-    if shifted:
+    if management_only:
         expired = runner.store.rows("packet_id=?", ("expired-queued-packet",))[0]
         assert expired["live_state"] == "entry_window_missed"
