@@ -72,6 +72,18 @@ reconciliation. An omission by itself, a contradiction on or before today,
 or a conflicting near-term contract-hours response still stops the cycle.
 Recheck before December 3, the earliest omitted session in the November response.
 
+Since the December 6 extended-hours rollout, IBKR has also returned one
+trailing 21:00–20:00 next-day interval in SPY `LiquidHours` that exactly
+matches the last record in the same response's `TradingHours`. In complete
+native projection recovery, this specific record may be excluded from the
+regular-hours comparison only when it immediately follows the last valid
+regular row on the same date, both dates are published regular sessions,
+and they lie after the required near-term coverage. The existing regular
+rows and coverage checks still apply. The receipt records the excluded
+record and hashes of both raw fields. This path uses the existing
+management-only gate and cannot authorize new buys. Other malformed
+responses, including extra duplicate rows, still fail closed.
+
 ## October 15 entry renewal
 
 The operator explicitly approved resolving the entry blocker and session-close-relative
