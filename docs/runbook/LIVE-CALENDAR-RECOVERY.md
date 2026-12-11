@@ -15,12 +15,14 @@ malformed successes, and other schedule/calendar disagreements fail closed. Time
 the live connection; it never uses fallback on a connection with an unanswered request.
 
 Fallback table: official [NYSE cash-equity calendar](https://www.nyse.com/trade/hours-calendars),
-2026 dates only, regular 09:30–16:00 New York sessions and published 13:00 early closes.
+2026 and 2027 dates, regular 09:30–16:00 New York sessions and published 13:00 early closes.
 Source [2026 calendar PDF](https://www.nyse.com/publicdocs/nyse/ICE_NYSE_2026_Yearly_Trading_Calendar.pdf),
 retrieved September 12, 2026, SHA-256:
 `70f5577eb43e60a9dbbecaae3cec23d0f02028c05c7f175013bb3e97816d394f`.
 Downloaded source retained with review evidence under the operator's temporary recovery directory.
-The normalized calendar digest also binds the source digest, timezone, and regular/early hours.
+The original normalized 2026 digest binds that source, timezone, and regular/early hours.
+The extended digest also binds the archived [NYSE Group holiday notice](../research/calendar-sources/nyse-holidays-2026-2028.pdf)
+and [core-hours capture](../research/calendar-sources/nyse-hours-2026-10-26.provenance.json).
 
 Each fallback use requests fresh SPY contract details, requires matching positive conId, stock/USD
 identity and New York timezone, and compares every advertised liquid-hours date with the table.
@@ -33,7 +35,7 @@ Qualification, historical schedule, and contract-details requests have five-seco
 The last successful schedule receipt is stored in live metadata `schedule_evidence`, containing
 source, fallback reason, normalized calendar hash, hours hash/coverage, validation time, and returned
 session horizon. It is cleared before each attempt so a failed cycle cannot present stale success.
-Native responses must contain every independently known session in the requested 2026 overlap,
+Native responses must contain every independently known session in the requested published overlap,
 as well as enough past and future coverage; aggregate counts cannot substitute for completeness.
 New buys recheck same-New-York-date freshness (at most 60 seconds, no future timestamps) immediately
 before submission. Closed dates cannot admit buys. Existing broker safety checks remain required.
@@ -42,9 +44,9 @@ before submission. Closed dates cannot admit buys. Existing broker safety checks
 
 The October 14, 2026 recovery request authorizes restoring existing-position management
 when IBKR projects full regular sessions on future published holidays or early-close dates.
-This exception requires live-armed mode and a current date from October 1 through December 31,
-2026. Every returned row must pass structural validation; all contradictions must be those
-two shapes on strictly future 2026 dates. Every requested published session must still be
+This exception requires live-armed mode and a current date from October 1, 2026 through December 31,
+2027. Every returned row must pass structural validation and all contradictions must be those
+two shapes on strictly future published dates. Every requested published session must still be
 present (past AND future), with at least 20 validated past sessions. Past/current disagreement,
 missing sessions, malformed or duplicate rows, wrong zones and other hour errors still reject.
 Fresh strict contract-hours agreement is required exactly as for the original fallback.
@@ -91,17 +93,20 @@ exit dispatch on October 15, 2026. Original fallback approval ended October 1 at
 New York; October 1-14 remains unapproved, with no retrospective entries or evidence replay.
 Renewal `renewal-2026-10-15` runs October 15 inclusive through January 1, 2027 exclusive.
 It covers validated unavailable-feed fallback AND rejected-future-projection fallback.
-Recovery authority is independently fixed at October 1-December 31; renewing or expiring
+Recovery authority covers the approved years independently. Renewing or expiring
 entry permission cannot disable management recovery.
 
-Both native and fallback entries require the entire ten-session holding period inside
-the published 2026 calendar. Native rows are compared against that table; fallback
-contract hours independently corroborate today and the next open session, not the
-entire future holding period. December 17 is the last possible 2026 entry (session ten:
-December 31); December 18 and later fail `calendar_entry_horizon_incomplete`, even if
-native IBKR supplies plausible but independently unverified 2027 rows. A separate calendar
-review is required before extending coverage. Review by December 10; no new task is created.
-No automatic renewal, capital increase, policy promotion, or broader disagreement exception.
+## December 7 continuation approval
+
+The operator authorized live calendar and fallback continuation through December 31, 2027
+under the existing E07/F00 rules. Fallback renewal `renewal-2027-01-01` applies from
+January 1, 2027 inclusive through January 1, 2028 exclusive.
+
+Both native and fallback live entries require all ten sessions within the published
+calendar. December 2026 entries can reach their tenth session in 2027. Fallback contract
+hours still have to corroborate today, all intervening closed dates, and the next open
+session. Session ten for a December 17, 2027 entry is December 31, 2027. The entry
+horizon gate blocks later starts until another reviewed extension.
 
 Receipts record approval ID, approval expiry, entry basis, today's validated open/close and
 the tenth session. The runner independently checks its configured holding horizon and persists
@@ -114,11 +119,11 @@ acquisition succeeds; freshness/expiry entry gates do not stop those management 
 disagreement outside the narrow recovery above or acquisition failure still fails the cycle closed
 and must be investigated promptly;
 recorded server-held GTC protective orders are not cancelled. The fallback's returned horizon is
-explicitly capped at December 31, 2026, so crossing the +45-day projection into 2027 does not
+explicitly capped at December 31, 2027, so crossing the +45-day projection into 2028 does not
 prematurely stop management. Valid native IBKR schedules are not restricted to fallback-table years.
-At that boundary, beyond-2026 hours are labeled unvalidated and excluded from returned coverage;
-current-year agreement is still mandatory, and the holding-horizon gate blocks new entries. Fallback is
-unavailable once the current date itself enters 2027; no unverified next-year calendar is inferred.
+At that boundary, beyond-2027 fallback hours are labeled unvalidated and excluded from returned coverage.
+Published-date agreement is still mandatory, and the holding-horizon gate blocks new entries. Fallback is
+unavailable once the current date enters 2028.
 
 ## Session-relative exits
 
