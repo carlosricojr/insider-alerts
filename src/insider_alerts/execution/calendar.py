@@ -1,6 +1,6 @@
 """Bounded operational calendar; never an input to the frozen research trial.
 
-NYSE published 2026 cash-equity holidays and early closes, retrieved 2026-09-12:
+NYSE published 2026–2027 cash-equity holidays and early closes:
 https://www.nyse.com/trade/hours-calendars
 No inferred years, network downloads, or dependency on broker schedule availability.
 """
@@ -18,12 +18,19 @@ from insider_alerts.execution.errors import IbkrExecutionError
 
 NEW_YORK = ZoneInfo("America/New_York")
 SOURCE = "NYSE-published-2026-v1"
+SOURCE_THROUGH_2027 = "NYSE-published-2026-2027-v1"
 SOURCE_PDF_SHA256 = "70f5577eb43e60a9dbbecaae3cec23d0f02028c05c7f175013bb3e97816d394f"
+HOLIDAY_NOTICE_SHA256 = "76775c27848d19dc15d7cac8927f6e85f63605aa715fe5401ed486aa722e1d23"
+CORE_HOURS_SHA256 = "3960e64cd7c9581c2e7a6d3f602342344eba1fac7b7476d51ddabb32b343fe11"
+PUBLISHED_CALENDAR_START = date(2026, 1, 1)
+PUBLISHED_CALENDAR_END = date(2027, 12, 31)
 MANAGEMENT_RECOVERY_START = date(2026, 10, 1)
 ENTRY_RENEWAL_START = date(2026, 10, 15)
 FALLBACK_ENTRY_EXPIRY = date(2027, 1, 1)
-ENTRY_HORIZON_LIMIT = date(2026, 12, 31)
+FALLBACK_ENTRY_2027_EXPIRY = date(2028, 1, 1)
+ENTRY_HORIZON_LIMIT = date(2027, 12, 31)
 PROJECTION_MANAGEMENT_ONLY = "calendar_future_projection_management_only"
+_EXTENDED_HOURS_ROLLOUT = date(2026, 12, 6)
 
 
 def entry_approval(day: date) -> str | None:
@@ -32,7 +39,17 @@ def entry_approval(day: date) -> str | None:
         return "original-2026-09"
     if ENTRY_RENEWAL_START <= day < FALLBACK_ENTRY_EXPIRY:
         return "renewal-2026-10-15"
+    if FALLBACK_ENTRY_EXPIRY <= day < FALLBACK_ENTRY_2027_EXPIRY:
+        return "renewal-2027-01-01"
     return None
+
+
+def entry_approval_expiry(day: date) -> date:
+    if day < ENTRY_RENEWAL_START:
+        return MANAGEMENT_RECOVERY_START
+    if day < FALLBACK_ENTRY_EXPIRY:
+        return FALLBACK_ENTRY_EXPIRY
+    return FALLBACK_ENTRY_2027_EXPIRY
 
 
 HOLIDAYS = frozenset(
@@ -51,6 +68,24 @@ HOLIDAYS = frozenset(
     )
 )
 EARLY_CLOSES = frozenset((date(2026, 11, 27), date(2026, 12, 24)))
+HOLIDAYS_2027 = frozenset(
+    date.fromisoformat(value)
+    for value in (
+        "2027-01-01",
+        "2027-01-18",
+        "2027-02-15",
+        "2027-03-26",
+        "2027-05-31",
+        "2027-06-18",
+        "2027-07-05",
+        "2027-09-06",
+        "2027-11-25",
+        "2027-12-24",
+    )
+)
+EARLY_CLOSES_2027 = frozenset((date(2027, 11, 26),))
+PUBLISHED_HOLIDAYS = HOLIDAYS | HOLIDAYS_2027
+PUBLISHED_EARLY_CLOSES = EARLY_CLOSES | EARLY_CLOSES_2027
 CALENDAR_SHA256 = hashlib.sha256(
     json.dumps(
         {
@@ -67,16 +102,35 @@ CALENDAR_SHA256 = hashlib.sha256(
         separators=(",", ":"),
     ).encode()
 ).hexdigest()
+CALENDAR_THROUGH_2027_SHA256 = hashlib.sha256(
+    json.dumps(
+        {
+            "source": SOURCE_THROUGH_2027,
+            "calendar_2026_sha256": CALENDAR_SHA256,
+            "holiday_notice_sha256": HOLIDAY_NOTICE_SHA256,
+            "core_hours_sha256": CORE_HOURS_SHA256,
+            "holidays_2027": sorted(map(str, HOLIDAYS_2027)),
+            "early_closes_2027": sorted(map(str, EARLY_CLOSES_2027)),
+            "through": PUBLISHED_CALENDAR_END.isoformat(),
+        },
+        sort_keys=True,
+        separators=(",", ":"),
+    ).encode()
+).hexdigest()
+
+
+def has_published_hours(day: date) -> bool:
+    return PUBLISHED_CALENDAR_START <= day <= PUBLISHED_CALENDAR_END
 
 
 def bounds(day: date) -> tuple[datetime, datetime] | None:
-    if day.year != 2026:
+    if not has_published_hours(day):
         raise IbkrExecutionError("CALENDAR_UNSUPPORTED_YEAR")
-    if day.weekday() >= 5 or day in HOLIDAYS:
+    if day.weekday() >= 5 or day in PUBLISHED_HOLIDAYS:
         return None
     return (
         datetime.combine(day, time(9, 30), NEW_YORK),
-        datetime.combine(day, time(13) if day in EARLY_CLOSES else time(16), NEW_YORK),
+        datetime.combine(day, time(13) if day in PUBLISHED_EARLY_CLOSES else time(16), NEW_YORK),
     )
 
 
@@ -86,20 +140,50 @@ def calendar_dates(around: datetime, count: int) -> list[date]:
     end = around.astimezone(NEW_YORK).date() + timedelta(days=45)
     start = end - timedelta(days=count - 1)
     today = around.astimezone(NEW_YORK).date()
-    if today.year != 2026 or start.year != 2026:
+    if not has_published_hours(today) or not has_published_hours(start):
         raise IbkrExecutionError("CALENDAR_UNSUPPORTED_RANGE")
     # Bound the published horizon independently of entry authorization. Entry
     # gates require the entire holding period; management may use a shorter tail.
-    end = min(end, date(2026, 12, 31))
+    end = min(end, PUBLISHED_CALENDAR_END)
     count = (end - start).days + 1
     return [day for offset in range(count) if bounds(day := start + timedelta(days=offset))]
 
 
-def validate_contract_hours(details: Any, contract: Any, around: datetime) -> dict[str, str]:
+def _copied_extended_hours_date(
+    rows: list[str], trading_hours: str, required_through: date, latest: date,
+) -> date | None:
+    """Identify the documented 23-hour tail copied from the same contract details."""
+    if len(rows) < 2 or not 0 < len(trading_hours) <= 4096:
+        return None
+    extended = rows[-1]
+    match = re.fullmatch(r"([0-9]{8}):2100-([0-9]{8}):2000", extended)
+    trading_rows = trading_hours.split(";")
+    if (
+        match is None
+        or not rows[-2].startswith(f"{match[1]}:")
+        or trading_rows[-1] != extended
+        or trading_rows.count(extended) != 1
+    ):
+        return None
+    start = datetime.strptime(match[1], "%Y%m%d").date()
+    end = datetime.strptime(match[2], "%Y%m%d").date()
+    if (
+        not required_through < start < end <= latest
+        or end != start + timedelta(days=1)
+        or any(bounds(day) is None or day in EARLY_CLOSES for day in (start, end))
+    ):
+        return None
+    return start
+
+
+def validate_contract_hours(
+    details: Any, contract: Any, around: datetime, *, allow_extended_hours_tail: bool = False,
+) -> dict[str, str]:
     """Accept a fresh request's exact SPY RTH agreement, including closed dates.
 
     Missing dates are unknown, not closed. Broker identity, timezone, duplicate dates,
-    multi-interval sessions, and today's/next-session coverage are all fail-closed.
+    multi-interval sessions, and today's/next-session coverage are fail-closed.
+    A complete native projection recovery may classify one known trailing record.
     """
     if not isinstance(details, list) or len(details) != 1:
         raise IbkrExecutionError("CALENDAR_CONTRACT_DETAILS_UNAVAILABLE")
@@ -123,11 +207,35 @@ def validate_contract_hours(details: Any, contract: Any, around: datetime) -> di
     unvalidated: list[str] = []
     all_days: set[date] = set()
     today = around.astimezone(NEW_YORK).date()
-    coverage_end = date(2026, 12, 31)
-    if today.year != 2026:
+    coverage_end = PUBLISHED_CALENDAR_END
+    if not has_published_hours(today):
         raise IbkrExecutionError("CALENDAR_UNSUPPORTED_YEAR")
+    next_open = today
+    while next_open <= coverage_end and bounds(next_open) is None:
+        next_open += timedelta(days=1)
+    # On an open day require the following open date too, not just today's stale hours.
+    if next_open == today:
+        next_open += timedelta(days=1)
+        while next_open <= coverage_end and bounds(next_open) is None:
+            next_open += timedelta(days=1)
+    next_open = min(next_open, coverage_end)
+    required = {today + timedelta(days=i) for i in range((next_open - today).days + 1)}
+    trading_hours = getattr(item, "tradingHours", None)
+    rows = text.split(";")
+    extended_row = ""
     try:
-        for entry in text.split(";"):
+        extended_date = None
+        if (
+            allow_extended_hours_tail
+            and today >= _EXTENDED_HOURS_ROLLOUT
+            and isinstance(trading_hours, str)
+        ):
+            extended_date = _copied_extended_hours_date(
+                rows, trading_hours, next_open, min(coverage_end, today + timedelta(days=14)),
+            )
+            if extended_date is not None:
+                extended_row = rows.pop()
+        for entry in rows:
             if re.fullmatch(r"\d{8}:(?:CLOSED|\d{4}-\d{8}:\d{4})", entry, re.ASCII) is None:
                 raise ValueError("invalid hours syntax")
             day_text, hours = entry.split(":", 1)
@@ -145,34 +253,34 @@ def validate_contract_hours(details: Any, contract: Any, around: datetime) -> di
                 closes = datetime.strptime(end_text, "%Y%m%d:%H%M").replace(tzinfo=NEW_YORK)
                 actual_bounds = (opens, closes)
             if day > coverage_end and MANAGEMENT_RECOVERY_START <= today <= coverage_end:
-                # Preserve current-year management, but do not claim to validate
-                # next-year dates. The independent holding-horizon gate blocks buys.
+                # Preserve management at the end of published coverage. The
+                # independent holding-horizon gate blocks buys beyond it.
                 unvalidated.append(str(day))
                 continue
             if actual_bounds != bounds(day):
                 raise IbkrExecutionError(f"CALENDAR_BROKER_HOURS_DISAGREEMENT:{day}")
             observed[day] = actual_bounds
+        if extended_date is not None and (
+            observed.get(extended_date) is None or max(all_days) != extended_date
+        ):
+            raise ValueError("extended row must follow the final regular session")
     except (ValueError, TypeError) as exc:
         raise IbkrExecutionError("CALENDAR_MALFORMED_LIQUID_HOURS") from exc
-    next_open = today
-    while next_open <= coverage_end and bounds(next_open) is None:
-        next_open += timedelta(days=1)
-    # On an open day require the following open date too, not just today's stale hours.
-    if next_open == today:
-        next_open += timedelta(days=1)
-        while next_open <= coverage_end and bounds(next_open) is None:
-            next_open += timedelta(days=1)
-    next_open = min(next_open, coverage_end)
-    required = {today + timedelta(days=i) for i in range((next_open - today).days + 1)}
     if not required.issubset(observed):
         raise IbkrExecutionError("CALENDAR_BROKER_HOURS_STALE_OR_INCOMPLETE")
-    return {
+    receipt = {
         "hours_sha256": hashlib.sha256(text.encode()).hexdigest(),
         "hours_first_date": str(min(observed)),
         "hours_last_date": str(max(observed)),
         "validated_at_utc": around.astimezone(UTC).isoformat(),
         "unvalidated_future_dates": ",".join(unvalidated),
     }
+    if extended_row and isinstance(trading_hours, str):
+        receipt.update(
+            extended_trading_hours_row=extended_row,
+            trading_hours_sha256=hashlib.sha256(trading_hours.encode()).hexdigest(),
+        )
+    return receipt
 
 
 def parse_native_schedule(schedule: Any) -> list[tuple[date, datetime, datetime]]:
@@ -219,16 +327,16 @@ def native_contradictions(
     """Classify known-calendar disagreements; do not treat them as valid sessions."""
     disagreements: dict[date, str] = {}
     for day, opens, closes in rows:
-        if day.year != 2026 or bounds(day) == (opens, closes):
+        if not has_published_hours(day) or bounds(day) == (opens, closes):
             continue
         kind = "OTHER"
-        if day in HOLIDAYS and closes.time() == time(16):
+        if day in PUBLISHED_HOLIDAYS and closes.time() == time(16):
             kind = "HOLIDAY_PROJECTED_OPEN"
-        elif day in EARLY_CLOSES and closes.time() == time(16):
+        elif day in PUBLISHED_EARLY_CLOSES and closes.time() == time(16):
             kind = "EARLY_CLOSE_PROJECTED_REGULAR"
         elif closes.time() == time(13):
             kind = (
-                "HOLIDAY_PROJECTED_SHORT_SESSION" if day in HOLIDAYS
+                "HOLIDAY_PROJECTED_SHORT_SESSION" if day in PUBLISHED_HOLIDAYS
                 else "REGULAR_PROJECTED_EARLY_CLOSE"
             )
         disagreements[day] = kind
@@ -260,7 +368,7 @@ def validate_future_projection_recovery(
     today = around.astimezone(NEW_YORK).date()
     # Management authority survives entry expiry. Entry approval is separately
     # evaluated by the broker gate, including the explicit October renewal.
-    if not MANAGEMENT_RECOVERY_START <= today <= date(2026, 12, 31):
+    if not MANAGEMENT_RECOVERY_START <= today <= PUBLISHED_CALENDAR_END:
         raise IbkrExecutionError("CALENDAR_PROJECTION_RECOVERY_NOT_AUTHORIZED")
     expected = calendar_dates(around, count)
     rows = parse_native_schedule(schedule)
@@ -273,7 +381,7 @@ def validate_future_projection_recovery(
     # The November feed combined future short sessions with omitted valid dates.
     # Recover existing positions only. A lone anomalous row or a legacy
     # projection with a coverage gap is still outside the authorized path.
-    window_end = min(today + timedelta(days=45), ENTRY_HORIZON_LIMIT)
+    window_end = min(today + timedelta(days=45), PUBLISHED_CALENDAR_END)
     management_only = bool(missing) and any(
         today < day <= window_end and kind in shifted for day, kind in disagreements.items()
     )
