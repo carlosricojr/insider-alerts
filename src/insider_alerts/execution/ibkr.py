@@ -643,7 +643,10 @@ class IbkrBroker:
         await asyncio.sleep(0.5)
         if trade.orderStatus.status in {"Inactive", "Cancelled", "ApiCancelled"}:
             raise IbkrExecutionError(
-                f"IBKR rejected entry for {symbol}: {trade.orderStatus.status} {trade.log}"
+                f"IBKR rejected entry for {symbol}: "
+                + self._order_rejection_detail(
+                    int(trade.order.orderId), order.account, trade.orderStatus.status,
+                )
             )
         return int(trade.order.orderId)
 
