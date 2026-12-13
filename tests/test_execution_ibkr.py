@@ -418,6 +418,28 @@ def test_account_snapshot_times_out_unknown_order_state_and_disconnects(
     assert broker._all_orders_checked_at == 0.0
 
 
+@pytest.mark.parametrize("status", ["Inactive", "Cancelled", "ApiCancelled"])
+def test_entry_rejection_uses_only_redacted_matching_errors(status: str) -> None:
+    broker = _mk_broker()
+    sent = []
+
+    def place(contract, order):
+        sent.append((order.action, order.totalQuantity, order.tif, order.orderRef))
+        order.orderId = 77
+        broker._errors.extend([(78, 201, "unrelated"), (77, 201, "ACCT and DU1234567")])
+        return _State(order=order, orderStatus=_State(status=status), log=["raw trade ACCT"])
+
+    broker.ib.placeOrder = place
+    broker._existing_trade = lambda ref: None  # type: ignore[method-assign]
+    with pytest.raises(IbkrExecutionError, match="IBKR rejected entry") as exc:
+        asyncio.run(broker.submit_market_on_open("TEST", 5, "ENTRY"))
+
+    assert sent == [("BUY", 5, "OPG", "ENTRY")]
+    detail = str(exc.value)
+    assert f"order_id=77 status={status}; code=201 message=[account] and [account]" in detail
+    assert all(text not in detail for text in ("raw trade", "ACCT", "DU1234567", "unrelated"))
+
+
 def test_submit_market_on_open_allows_partial_fills() -> None:
     broker = _mk_broker()
     captured: dict[str, object] = {}
