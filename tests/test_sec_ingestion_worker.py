@@ -338,6 +338,7 @@ def test_sec_ingestion_exits_on_structural_heartbeat_failure(monkeypatch, tmp_pa
         poll_called = True
         raise AssertionError("structural heartbeat failure must stop before polling")
 
+    monkeypatch.setattr(cli, "ensure_kill_on_close_process_tree", lambda: None)
     monkeypatch.setattr(cli, "AutopilotHealthStore", lambda _path: ReadonlyHealthStore())
     monkeypatch.setattr(cli, "runtime_source_fingerprint", lambda: "a" * 64)
     monkeypatch.setattr(cli, "run_sec_poll_once", forbidden_poll)
