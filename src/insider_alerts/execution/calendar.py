@@ -170,10 +170,18 @@ def _copied_extended_hours_date(
     if (
         not required_through < start < end <= latest
         or end != start + timedelta(days=1)
-        or any(bounds(day) is None or day in EARLY_CLOSES for day in (start, end))
+        or any(bounds(day) is None or day in PUBLISHED_EARLY_CLOSES for day in (start, end))
     ):
         return None
     return start
+
+
+def _session_label(session: tuple[datetime, datetime] | None) -> str:
+    """Format parsed Eastern bounds, preserving both dates for overnight intervals."""
+    if session is None:
+        return "CLOSED"
+    opens, closes = session
+    return f"{opens:%Y%m%dT%H%M}/{closes:%Y%m%dT%H%M}"
 
 
 def validate_contract_hours(
@@ -203,6 +211,14 @@ def validate_contract_hours(
     text = getattr(item, "liquidHours", None)
     if not isinstance(text, str) or not text or len(text) > 4096:
         raise IbkrExecutionError("CALENDAR_LIQUID_HOURS_UNAVAILABLE")
+    # Malformed Unicode must not mask the calendar error while hashing rejected input.
+    hours_sha256 = hashlib.sha256(text.encode(errors="surrogatepass")).hexdigest()
+
+    def malformed(reason: str) -> IbkrExecutionError:
+        return IbkrExecutionError(
+            f"CALENDAR_MALFORMED_LIQUID_HOURS reason={reason} hours_sha256={hours_sha256}"
+        )
+
     observed: dict[date, tuple[datetime, datetime] | None] = {}
     unvalidated: list[str] = []
     all_days: set[date] = set()
@@ -237,13 +253,13 @@ def validate_contract_hours(
                 extended_row = rows.pop()
         for entry in rows:
             if re.fullmatch(r"\d{8}:(?:CLOSED|\d{4}-\d{8}:\d{4})", entry, re.ASCII) is None:
-                raise ValueError("invalid hours syntax")
+                raise malformed("invalid_syntax")
             day_text, hours = entry.split(":", 1)
             day = datetime.strptime(day_text, "%Y%m%d").date()
             if abs((day - around.astimezone(NEW_YORK).date()).days) > 14:
-                raise ValueError("hours outside bounded observation window")
+                raise malformed("outside_window")
             if day in all_days:
-                raise ValueError("duplicate date")
+                raise malformed("duplicate_date")
             all_days.add(day)
             if hours == "CLOSED":
                 actual_bounds = None
@@ -257,28 +273,46 @@ def validate_contract_hours(
                 # independent holding-horizon gate blocks buys beyond it.
                 unvalidated.append(str(day))
                 continue
-            if actual_bounds != bounds(day):
-                raise IbkrExecutionError(f"CALENDAR_BROKER_HOURS_DISAGREEMENT:{day}")
+            expected_bounds = bounds(day)
+            if actual_bounds != expected_bounds:
+                shared_tail = (
+                    isinstance(trading_hours, str)
+                    and 0 < len(trading_hours) <= 4096
+                    and text.rsplit(";", 1)[-1] == trading_hours.rsplit(";", 1)[-1] == entry
+                )
+                raise IbkrExecutionError(
+                    f"CALENDAR_BROKER_HOURS_DISAGREEMENT:{day}"
+                    f" expected_et={_session_label(expected_bounds)}"
+                    f" observed_et={_session_label(actual_bounds)}"
+                    f" shared_tail={shared_tail} hours_sha256={hours_sha256}"
+                )
             observed[day] = actual_bounds
         if extended_date is not None and (
             observed.get(extended_date) is None or max(all_days) != extended_date
         ):
-            raise ValueError("extended row must follow the final regular session")
-    except (ValueError, TypeError) as exc:
-        raise IbkrExecutionError("CALENDAR_MALFORMED_LIQUID_HOURS") from exc
-    if not required.issubset(observed):
-        raise IbkrExecutionError("CALENDAR_BROKER_HOURS_STALE_OR_INCOMPLETE")
+            raise malformed("invalid_tail_position")
+    except (ValueError, TypeError):
+        raise malformed("invalid_datetime") from None
+    if missing := required - observed.keys():
+        raise IbkrExecutionError(
+            "CALENDAR_BROKER_HOURS_STALE_OR_INCOMPLETE"
+            f" first_missing={min(missing)} hours_sha256={hours_sha256}"
+        )
     receipt = {
-        "hours_sha256": hashlib.sha256(text.encode()).hexdigest(),
+        "hours_sha256": hours_sha256,
         "hours_first_date": str(min(observed)),
         "hours_last_date": str(max(observed)),
         "validated_at_utc": around.astimezone(UTC).isoformat(),
         "unvalidated_future_dates": ",".join(unvalidated),
     }
     if extended_row and isinstance(trading_hours, str):
+        try:
+            trading_digest = hashlib.sha256(trading_hours.encode()).hexdigest()
+        except UnicodeEncodeError:
+            raise IbkrExecutionError("CALENDAR_MALFORMED_TRADING_HOURS") from None
         receipt.update(
             extended_trading_hours_row=extended_row,
-            trading_hours_sha256=hashlib.sha256(trading_hours.encode()).hexdigest(),
+            trading_hours_sha256=trading_digest,
         )
     return receipt
 
