@@ -6,6 +6,7 @@ import json
 import math
 import sqlite3
 from collections.abc import Sequence
+from contextlib import closing
 from dataclasses import asdict, dataclass, field, replace
 from datetime import UTC, date, datetime, time, timedelta
 from pathlib import Path
@@ -369,8 +370,12 @@ class CanaryStore:
             )
             conn.commit()
 
+    def candidate_ids(self) -> set[str]:
+        with closing(self.connect()) as conn:
+            return {row[0] for row in conn.execute("SELECT packet_id FROM candidates")}
+
     def has_candidate(self, packet_id: str) -> bool:
-        with self.connect() as conn:
+        with closing(self.connect()) as conn:
             return (
                 conn.execute("SELECT 1 FROM candidates WHERE packet_id=?", (packet_id,)).fetchone()
                 is not None
@@ -725,9 +730,16 @@ class CanaryRunner:
             start_date=activation.astimezone(NEW_YORK).date(),
         )
         detected = eligible_count = rejected = 0
+        known_ids: set[str] | None = None
         for signal in signals:
             self._mark_auxiliary_stage("candidate_lookup")
-            if signal.signal_at < activation or self.store.has_candidate(signal.packet_id):
+            if signal.signal_at < activation:
+                continue
+            # Candidate IDs are permanent. Recheck misses for inserts since the
+            # snapshot, including earlier signals in this discovery.
+            if known_ids is None:
+                known_ids = self.store.candidate_ids()
+            if signal.packet_id in known_ids or self.store.has_candidate(signal.packet_id):
                 continue
             detected += 1
             qualification_error: str | None = None
