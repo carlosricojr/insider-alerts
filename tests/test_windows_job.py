@@ -34,11 +34,33 @@ class FakeJobApi:
         self.events.append(("close", handle))
 
 
+def _isolate_job_state(monkeypatch: pytest.MonkeyPatch) -> None:
+    # A real job may own the pytest process. Closing its handle would kill the
+    # suite before pytest can report failures. Restore both globals on teardown.
+    monkeypatch.setattr(windows_job, "_PROCESS_JOB_HANDLE", None)
+    monkeypatch.setattr(windows_job, "_PROCESS_JOB_API", None)
+
+
 @pytest.fixture(autouse=True)
-def reset_job_state():  # type: ignore[no-untyped-def]
-    windows_job._close_process_job()
-    yield
-    windows_job._close_process_job()
+def _isolated_process_job(monkeypatch: pytest.MonkeyPatch) -> None:
+    _isolate_job_state(monkeypatch)
+
+
+def test_fake_job_never_closes_an_existing_process_job(monkeypatch: pytest.MonkeyPatch) -> None:
+    owner = FakeJobApi()
+    monkeypatch.setattr(windows_job, "_PROCESS_JOB_HANDLE", 99)
+    monkeypatch.setattr(windows_job, "_PROCESS_JOB_API", owner)
+    inner = FakeJobApi()
+
+    with monkeypatch.context() as patch:
+        _isolate_job_state(patch)
+        windows_job.ensure_kill_on_close_process_tree(platform="nt", api=inner)
+        windows_job._close_process_job()
+
+    assert inner.events[-1] == ("close", 42)
+    assert owner.events == []
+    assert windows_job._PROCESS_JOB_HANDLE == 99
+    assert windows_job._PROCESS_JOB_API is owner
 
 
 def test_non_windows_process_tree_ownership_is_a_noop() -> None:
@@ -70,6 +92,8 @@ def test_failed_assignment_closes_job_and_allows_retry() -> None:
     retry_api = FakeJobApi()
     windows_job.ensure_kill_on_close_process_tree(platform="nt", api=retry_api)
     assert retry_api.events[-1] == ("assign", 42)
+    windows_job._close_process_job()
+    assert retry_api.events[-1] == ("close", 42)
 
 
 def test_taskkill_launch_failure_is_fatal_cleanup_uncertainty(monkeypatch) -> None:
