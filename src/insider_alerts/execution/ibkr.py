@@ -47,6 +47,51 @@ _OPEN_ORDERS_TIMEOUT_SECONDS = 10.0
 _SCHEDULE_TIMEOUT_SECONDS = 5.0
 
 
+def _complete_usd_commission(
+    trade: Any, *, order_id: int, filled: float, remaining: float,
+) -> float | None:
+    """Return a complete order fee or leave it unknown without delaying management."""
+    # The ledger stores one amount per order. A partial sum could become permanent.
+    if not trade.fills or filled <= 0 or remaining != 0 or trade.orderStatus.status != "Filled":
+        return None
+    order = trade.order
+    seen: set[str] = set()
+    shares = total = 0.0
+    try:
+        if (
+            not math.isfinite(filled) or filled != float(order.totalQuantity)
+            or order_id <= 0 or order.permId <= 0 or trade.contract.conId <= 0
+            or not order.account
+        ):
+            return None
+        for fill in trade.fills:
+            execution = fill.execution
+            report = fill.commissionReport
+            # ib_async initializes a pending report with commission=0 and a blank execId.
+            if (
+                not execution.execId.strip() or execution.execId in seen
+                or execution.orderId != order_id or execution.permId != order.permId
+                or execution.acctNumber != order.account
+                or fill.contract.conId != trade.contract.conId
+                or report is None or report.execId != execution.execId or report.currency != "USD"
+                or type(report.commission) not in (float, int)
+            ):
+                return None
+            fee = float(report.commission)
+            quantity = float(execution.shares)
+            if (
+                not math.isfinite(fee) or abs(fee) == sys.float_info.max
+                or not math.isfinite(quantity) or quantity <= 0
+            ):
+                return None
+            seen.add(execution.execId)
+            shares += quantity
+            total += fee
+    except (AttributeError, TypeError, ValueError, OverflowError):
+        return None
+    return total if shares == filled and math.isfinite(total) else None
+
+
 class IbkrBroker:
     def __init__(
         self,
@@ -1078,12 +1123,6 @@ class IbkrBroker:
                     remaining = 0.0
                     average_price = sum(float(e.shares) * float(e.price)
                                         for e in executions) / shares
-            commissions = [
-                float(fill.commissionReport.commission)
-                for fill in trade.fills
-                if fill.commissionReport is not None
-                and math.isfinite(float(fill.commissionReport.commission))
-            ]
             output.append(
                 BrokerOrder(
                     order_id=order_id,
@@ -1094,7 +1133,9 @@ class IbkrBroker:
                     filled=filled,
                     remaining=remaining,
                     average_fill_price=average_price,
-                    commission=sum(commissions) if commissions else None,
+                    commission=_complete_usd_commission(
+                        trade, order_id=order_id, filled=filled, remaining=remaining,
+                    ),
                     perm_id=int(trade.order.permId), conid=int(trade.contract.conId),
                     limit_price=(float(trade.order.lmtPrice)
                                  if trade.order.orderType == "LMT" else None),

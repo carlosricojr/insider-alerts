@@ -611,9 +611,11 @@ def test_missing_protective_orders_are_recreated_while_position_exists(
     assert runner.store.rows()[0]["live_state"] == "open"
 
 
+@pytest.mark.parametrize("fee", [None, 0.0, 0.42])
 def test_filled_target_closes_position_and_persists_exit_commission(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
+    fee: float | None,
 ) -> None:
     now = datetime(2026, 1, 5, 14, 18, 30, tzinfo=UTC)
     runner, broker = _runner(tmp_path, monkeypatch, now)
@@ -638,7 +640,7 @@ def test_filled_target_closes_position_and_persists_exit_commission(
             20,
             0,
             11.0,
-            0.42,
+            fee,
         ),
         BrokerOrder(202, f"IA-E07-{token}-STOP", "TEST", "stop", "Cancelled", 0, 20, 0),
     ]
@@ -647,7 +649,41 @@ def test_filled_target_closes_position_and_persists_exit_commission(
     assert result.live_closed == 1
     assert row["live_state"] == "closed"
     assert row["live_exit_reason"] == "target"
-    assert row["live_exit_commission"] == 0.42
+    assert row["live_exit_commission"] == fee
+
+    broker.order_values[0] = replace(broker.order_values[0], commission=0.50)
+    assert asyncio.run(runner.cycle(now + timedelta(minutes=14))).live_closed == 0
+    assert runner.store.rows()[0]["live_exit_commission"] == fee
+
+
+@pytest.mark.parametrize("fee", [0.0, 0.35])
+def test_entry_protected_before_commission_arrives_and_records_it_once(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch, fee: float,
+) -> None:
+    now = datetime(2026, 1, 5, 14, 18, 30, tzinfo=UTC)
+    runner, broker = _runner(tmp_path, monkeypatch, now)
+    asyncio.run(runner.cycle(now))
+    token = broker_token("crash-test-packet")
+    entry = BrokerOrder(101, f"IA-E07-{token}-ENTRY", "TEST", "entry", "Filled", 20, 0, 10)
+    broker.snapshot = AccountSnapshot("ACCOUNT", 293.5, 293.5, 293.5, {"TEST": 20}, 0)
+    broker.order_values = [entry]
+    assert asyncio.run(runner.cycle(now + timedelta(minutes=12))).live_opened == 1
+    assert len(broker.protected) == 1
+    assert runner.store.rows()[0]["live_entry_commission"] is None
+
+    broker.snapshot = replace(broker.snapshot, open_order_count=2)
+    broker.order_values.extend([
+        BrokerOrder(201, f"IA-E07-{token}-TARGET", "TEST", "target", "Submitted", 0, 20, 0),
+        BrokerOrder(202, f"IA-E07-{token}-STOP", "TEST", "stop", "Submitted", 0, 20, 0),
+    ])
+    for minute, reported in enumerate((fee, None, 0.50), start=13):
+        broker.order_values[0] = replace(entry, commission=reported)
+        asyncio.run(runner.cycle(now + timedelta(minutes=minute)))
+        row = runner.store.rows()[0]
+        assert row["live_entry_commission"] == fee
+        assert row["live_state"] == "open"
+    assert len(broker.protected) == broker.entry_calls == 1
+    assert not broker.cancelled_orders and not broker.market_exits and not broker.moc_calls
 
 
 @pytest.mark.parametrize("adopted", [False, True])
