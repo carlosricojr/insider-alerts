@@ -185,6 +185,77 @@ def _runner(
     return runner, broker
 
 
+def test_discovery_reads_known_ids_once_and_rechecks_misses(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime(2026, 1, 5, 14, 18, 30, tzinfo=UTC)
+    runner, broker = _runner(tmp_path, monkeypatch, now)
+    activation = now - timedelta(hours=2)
+    signals = [replace(_signal(now), packet_id=f"known-{i}") for i in range(3)]
+    monkeypatch.setattr(
+        "insider_alerts.execution.canary.load_delivered_signals",
+        lambda *args, **kwargs: signals,
+    )
+    assert asyncio.run(runner._discover(activation, broker.session_values, now)).detected == 3
+
+    connections: list[sqlite3.Connection] = []
+    connect = runner.store.connect
+
+    def track_connection() -> sqlite3.Connection:
+        connections.append(connect())
+        return connections[-1]
+
+    monkeypatch.setattr(runner.store, "connect", track_connection)
+    assert asyncio.run(runner._discover(activation, broker.session_values, now)).detected == 0
+    assert len(connections) == 1
+    connections.clear()
+
+    first = replace(_signal(now), packet_id="KNOWN-0", symbol="FIRST")
+    concurrent = replace(_signal(now), packet_id="concurrent", symbol="OTHER")
+    last = replace(_signal(now), packet_id="last", symbol="LAST")
+    signals.extend([first, first, concurrent, last])
+    calls: list[str] = []
+
+    async def fetch(symbol: str) -> list[DailyBar]:
+        calls.append(symbol)
+        if symbol == "FIRST":
+            # Both reads have released their handles before network I/O.
+            assert len(connections) == 2
+            for connection in connections:
+                with pytest.raises(sqlite3.ProgrammingError, match="closed"):
+                    connection.execute("SELECT 1")
+            runner.store.insert_candidate(
+                concurrent, session=None, rank=None, is_eligible=False, reason="test",
+                prior_close=None, median_dollar_volume=None, quantity=0, now=now,
+            )
+        return broker.bar_values
+
+    monkeypatch.setattr(broker, "daily_bars", fetch)
+    result = asyncio.run(runner._discover(activation, broker.session_values, now))
+    assert result.detected == 2
+    assert calls == ["FIRST", "LAST"]
+    connections.clear()
+    assert asyncio.run(runner._discover(activation, broker.session_values, now)).detected == 0
+    assert len(connections) == 1
+
+
+def test_discovery_checks_activation_before_ledger_and_fails_closed_on_read_error(
+    tmp_path: Path, monkeypatch: pytest.MonkeyPatch,
+) -> None:
+    now = datetime(2026, 1, 5, 14, 18, 30, tzinfo=UTC)
+    runner, broker = _runner(tmp_path, monkeypatch, now)
+
+    def fail_read() -> set[str]:
+        raise sqlite3.OperationalError("candidate ledger unavailable")
+
+    monkeypatch.setattr(runner.store, "candidate_ids", fail_read)
+    assert asyncio.run(runner._discover(now, broker.session_values, now)).detected == 0
+    with pytest.raises(sqlite3.OperationalError, match="candidate ledger unavailable"):
+        asyncio.run(runner.cycle(now))
+    assert runner.store.rows() == []
+    assert broker.entry_calls == 0
+
+
 def test_discovery_quarantines_unqualifiable_contract_and_continues(
     tmp_path: Path,
     monkeypatch: pytest.MonkeyPatch,
