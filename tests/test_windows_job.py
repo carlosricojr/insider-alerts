@@ -41,6 +41,11 @@ def _isolate_job_state(monkeypatch: pytest.MonkeyPatch) -> None:
     monkeypatch.setattr(windows_job, "_PROCESS_JOB_API", None)
 
 
+@pytest.fixture(autouse=True)
+def _isolated_process_job(monkeypatch: pytest.MonkeyPatch) -> None:
+    _isolate_job_state(monkeypatch)
+
+
 def test_fake_job_never_closes_an_existing_process_job(monkeypatch: pytest.MonkeyPatch) -> None:
     owner = FakeJobApi()
     monkeypatch.setattr(windows_job, "_PROCESS_JOB_HANDLE", 99)
@@ -58,8 +63,7 @@ def test_fake_job_never_closes_an_existing_process_job(monkeypatch: pytest.Monke
     assert windows_job._PROCESS_JOB_API is owner
 
 
-def test_non_windows_process_tree_ownership_is_a_noop(monkeypatch: pytest.MonkeyPatch) -> None:
-    _isolate_job_state(monkeypatch)
+def test_non_windows_process_tree_ownership_is_a_noop() -> None:
     api = FakeJobApi()
 
     windows_job.ensure_kill_on_close_process_tree(platform="posix", api=api)
@@ -67,10 +71,7 @@ def test_non_windows_process_tree_ownership_is_a_noop(monkeypatch: pytest.Monkey
     assert api.events == []
 
 
-def test_windows_process_tree_is_assigned_to_kill_on_close_job(
-    monkeypatch: pytest.MonkeyPatch,
-) -> None:
-    _isolate_job_state(monkeypatch)
+def test_windows_process_tree_is_assigned_to_kill_on_close_job() -> None:
     api = FakeJobApi()
 
     windows_job.ensure_kill_on_close_process_tree(platform="nt", api=api)
@@ -81,8 +82,7 @@ def test_windows_process_tree_is_assigned_to_kill_on_close_job(
     assert api.events[-1] == ("close", 42)
 
 
-def test_failed_assignment_closes_job_and_allows_retry(monkeypatch: pytest.MonkeyPatch) -> None:
-    _isolate_job_state(monkeypatch)
+def test_failed_assignment_closes_job_and_allows_retry() -> None:
     failed_api = FakeJobApi(fail_assignment=True)
 
     with pytest.raises(windows_job.WindowsJobError, match="assignment failed"):
@@ -92,6 +92,8 @@ def test_failed_assignment_closes_job_and_allows_retry(monkeypatch: pytest.Monke
     retry_api = FakeJobApi()
     windows_job.ensure_kill_on_close_process_tree(platform="nt", api=retry_api)
     assert retry_api.events[-1] == ("assign", 42)
+    windows_job._close_process_job()
+    assert retry_api.events[-1] == ("close", 42)
 
 
 def test_taskkill_launch_failure_is_fatal_cleanup_uncertainty(monkeypatch) -> None:
