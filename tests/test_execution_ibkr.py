@@ -687,7 +687,8 @@ def test_completed_target_reconstructs_only_complete_bound_executions(complete: 
                        orderRef="IA-E07-TEST-TARGET")
     execution = Execution(execId="unique", orderId=20, permId=120, acctNumber="ACCT",
                           shares=16 if complete else 8, price=12.3)
-    fill = Fill(contract, execution, CommissionReport(commission=.35), None)
+    report = CommissionReport(execId="unique", commission=.35, currency="USD")
+    fill = Fill(contract, execution, report, None)
     trade = Trade(contract, order, OrderStatus(status="Filled"), [fill])
     broker.ib.trades = lambda: [trade]
     result = asyncio.run(broker.orders())[0]
@@ -695,6 +696,91 @@ def test_completed_target_reconstructs_only_complete_bound_executions(complete: 
     assert result.filled == (16 if complete else 0)
     assert result.average_fill_price == (12.3 if complete else 0)
     assert result.limit_price == .01
+    assert result.commission == (.35 if complete else None)
+
+
+def _split_fill_trade() -> ib_async.Trade:
+    contract = ib_async.Stock("TEST", "SMART", "USD", conId=123)
+    order = ib_async.LimitOrder("SELL", 16, 12, orderId=20, permId=120, account="ACCT",
+                                orderRef="IA-E07-TEST-TARGET")
+    status = ib_async.OrderStatus(status="Filled", filled=16, remaining=0, avgFillPrice=12)
+    fills = [
+        ib_async.Fill(
+            contract,
+            ib_async.Execution(execId=key, orderId=20, permId=120, acctNumber="ACCT",
+                               shares=8, price=12),
+            ib_async.CommissionReport(execId=key, commission=fee, currency="USD"),
+            None,
+        )
+        for key, fee in (("first", .25), ("second", .10))
+    ]
+    return ib_async.Trade(contract, order, status, fills)
+
+
+def test_pending_commission_is_unknown_until_all_reports_arrive() -> None:
+    from dataclasses import replace
+
+    broker = _mk_broker()
+    trade = _split_fill_trade()
+    broker.ib.trades = lambda: [trade]
+    report = ib_async.CommissionReport()  # ib_async attaches a placeholder at execDetails.
+    trade.fills[1] = trade.fills[1]._replace(commissionReport=report)
+    pending, = asyncio.run(broker.orders())
+    assert pending.commission is None
+    assert (pending.status, pending.filled, pending.average_fill_price) == ("Filled", 16, 12)
+
+    report.execId, report.currency, report.commission = "second", "USD", .10
+    complete, = asyncio.run(broker.orders())
+    assert complete == replace(pending, commission=.35)
+    trade.fills[0].commissionReport.commission = report.commission = 0.0
+    assert asyncio.run(broker.orders()) == [replace(pending, commission=0.0)]
+    report.commission = -.05
+    assert asyncio.run(broker.orders()) == [replace(pending, commission=-.05)]
+
+
+@pytest.mark.parametrize("defect", [
+    "missing", "mismatch", "duplicate", "currency", "partial", "cancelled", "missing_fill",
+    "account", "contract", "perm_id", "order_id", "sentinel", "infinite", "nan", "malformed",
+])
+def test_ambiguous_commission_does_not_hide_order(defect: str) -> None:
+    broker = _mk_broker()
+    trade = _split_fill_trade()
+    broker.ib.trades = lambda: [trade]
+    second = trade.fills[1]
+    report = second.commissionReport
+    if defect == "missing":
+        trade.fills[1] = second._replace(commissionReport=None)
+    elif defect == "mismatch":
+        report.execId = "other"
+    elif defect == "duplicate":
+        report.execId = second.execution.execId = "first"
+    elif defect == "currency":
+        report.currency = "EUR"
+    elif defect in {"partial", "cancelled"}:
+        trade.fills.pop()
+        status = "Submitted" if defect == "partial" else "Cancelled"
+        trade.orderStatus = ib_async.OrderStatus(status=status, filled=8, remaining=8)
+    elif defect == "missing_fill":
+        trade.fills.pop()
+    elif defect == "account":
+        second.execution.acctNumber = "OTHER"
+    elif defect == "contract":
+        trade.fills[1] = second._replace(contract=ib_async.Stock("TEST", conId=456))
+    elif defect == "perm_id":
+        second.execution.permId = 121
+    elif defect == "order_id":
+        second.execution.orderId = 21
+    else:
+        report.commission = {
+            "sentinel": sys.float_info.max, "infinite": float("inf"),
+            "nan": float("nan"), "malformed": None,
+        }[defect]
+
+    result, = asyncio.run(broker.orders())
+    assert result.commission is None
+    assert (result.order_id, result.filled, result.status) == (
+        20, trade.orderStatus.filled, trade.orderStatus.status,
+    )
 
 
 @pytest.mark.parametrize("fresh_quantity", [0, 3])
