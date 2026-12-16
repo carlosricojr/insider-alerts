@@ -113,6 +113,56 @@ def test_hours_fail_closed(hours: str) -> None:
 
 
 @pytest.mark.parametrize(
+    "row,observed",
+    [
+        ("20260914:CLOSED", "CLOSED"),
+        ("20260914:0931-20260914:1600", "20260914T0931/20260914T1600"),
+        ("20260914:2100-20260915:2000", "20260914T2100/20260915T2000"),
+    ],
+)
+def test_hours_disagreement_reports_only_parsed_bounds_and_digest(row: str, observed: str) -> None:
+    hours = f"{row};untrusted\ntext"
+    data = details(hours)
+    data[0].tradingHours = f"untrusted;{row}"
+    with pytest.raises(IbkrExecutionError) as failure:
+        validate_contract_hours(data, CONTRACT, NOW)
+    assert str(failure.value) == (
+        "CALENDAR_BROKER_HOURS_DISAGREEMENT:2026-09-14"
+        f" expected_et=20260914T0930/20260914T1600 observed_et={observed}"
+        f" shared_tail=False hours_sha256={hashlib.sha256(hours.encode()).hexdigest()}"
+    )
+
+
+@pytest.mark.parametrize(
+    "hours,reason",
+    [
+        ("20261312:CLOSED", "invalid_datetime"),
+        ("untrusted\ntext", "invalid_syntax"),
+        ("\ud800", "invalid_syntax"),
+        (HOURS + ";20260912:CLOSED", "duplicate_date"),
+        ("20261225:CLOSED", "outside_window"),
+    ],
+)
+def test_malformed_hours_are_fingerprinted_without_echoing_input(hours: str, reason: str) -> None:
+    with pytest.raises(IbkrExecutionError) as failure:
+        validate_contract_hours(details(hours), CONTRACT, NOW)
+    digest = hashlib.sha256(hours.encode(errors="surrogatepass")).hexdigest()
+    assert str(failure.value) == (
+        f"CALENDAR_MALFORMED_LIQUID_HOURS reason={reason} hours_sha256={digest}"
+    )
+
+
+def test_incomplete_hours_identify_first_missing_required_day() -> None:
+    hours = "20260912:CLOSED"
+    with pytest.raises(IbkrExecutionError) as failure:
+        validate_contract_hours(details(hours), CONTRACT, NOW)
+    assert str(failure.value) == (
+        "CALENDAR_BROKER_HOURS_STALE_OR_INCOMPLETE first_missing=2026-09-13"
+        f" hours_sha256={hashlib.sha256(hours.encode()).hexdigest()}"
+    )
+
+
+@pytest.mark.parametrize(
     "field,value", [("conId", 0), ("symbol", "QQQ"), ("secType", "OPT"), ("currency", "EUR")]
 )
 def test_identity_fail_closed(field: str, value: object) -> None:
@@ -696,6 +746,23 @@ def december_projected_schedule(now: datetime = MIXED_HOURS_NOW) -> SimpleNamesp
     return projected_schedule(now, (date(2026, 12, 24), date(2026, 12, 25)))
 
 
+def test_sunday_overnight_tail_is_reported_and_never_authorizes_management() -> None:
+    # Synthetic Sunday interval without a regular-hours row for that date.
+    tail = "20261213:2100-20261214:2000"
+    hours = DECEMBER_REGULAR_HOURS.split("20261213:")[0] + tail
+    value = broker(FakeIb(december_projected_schedule(), hours, trading_hours=f"private;{tail}"))
+    value.schedule_evidence = {"source": "stale"}
+    with pytest.raises(IbkrExecutionError) as failure:
+        asyncio.run(value.sessions(around=MIXED_HOURS_NOW, count=120))
+    assert str(failure.value) == (
+        "CALENDAR_BROKER_HOURS_DISAGREEMENT:2026-12-13"
+        " expected_et=CLOSED observed_et=20261213T2100/20261214T2000"
+        f" shared_tail=True hours_sha256={hashlib.sha256(hours.encode()).hexdigest()}"
+    )
+    assert value.schedule_evidence == {}
+    assert value.session_bounds(MIXED_HOURS_NOW) is None
+
+
 def test_copied_extended_hours_restore_only_management() -> None:
     clean = broker(FakeIb(december_projected_schedule(), DECEMBER_REGULAR_HOURS))
     asyncio.run(clean.sessions(around=MIXED_HOURS_NOW, count=120))
@@ -759,6 +826,27 @@ def test_copied_extended_hours_reject_near_misses(liquid: str, trading: str) -> 
     assert value.session_bounds(MIXED_HOURS_NOW) is None
 
 
+def test_mixed_hours_report_tail_before_last_session() -> None:
+    hours = MIXED_LIQUID_HOURS.replace(
+        "20261215:0930", "20261216:0930-20261216:1600;20261215:0930",
+    )
+    data = details(hours)
+    data[0].tradingHours = DECEMBER_TRADING_HOURS
+    with pytest.raises(IbkrExecutionError, match="reason=invalid_tail_position"):
+        validate_contract_hours(data, CONTRACT, MIXED_HOURS_NOW, allow_extended_hours_tail=True)
+
+
+def test_mixed_hours_reject_malformed_trading_unicode_without_echo() -> None:
+    fake = FakeIb(
+        december_projected_schedule(), MIXED_LIQUID_HOURS,
+        trading_hours=f"\ud800;{COPIED_EXTENDED_ROW}",
+    )
+    value = broker(fake)
+    with pytest.raises(IbkrExecutionError, match="^CALENDAR_MALFORMED_TRADING_HOURS$"):
+        asyncio.run(value.sessions(around=MIXED_HOURS_NOW, count=120))
+    assert value.schedule_evidence == {}
+
+
 def test_mixed_hours_unavailable_feed_still_fails_closed() -> None:
     value = broker(FakeIb([], MIXED_LIQUID_HOURS, trading_hours=DECEMBER_TRADING_HOURS))
     with pytest.raises(IbkrExecutionError, match="CALENDAR_MALFORMED_LIQUID_HOURS"):
@@ -807,8 +895,18 @@ def test_mixed_hours_never_validates_an_unpublished_year() -> None:
             "20261223:0930-20261223:1600",
             "20261223:2100-20261224:2000",
         ),
+        (
+            # The following Saturday also independently rules out this interval.
+            datetime(2027, 11, 23, 12, tzinfo=NEW_YORK),
+            "20271123:0930-20271123:1600;20271124:0930-20271124:1600;"
+            "20271125:CLOSED;20271126:0930-20271126:1300",
+            "20271126:2100-20271127:2000",
+        ),
     ],
-    ids=("before_ibkr_rollout", "required_corroboration_date", "ends_on_early_close"),
+    ids=(
+        "before_ibkr_rollout", "required_corroboration_date",
+        "ends_on_early_close", "starts_on_2027_early_close",
+    ),
 )
 def test_mixed_hours_limits_recovery_by_date(now: datetime, regular: str, extra: str) -> None:
     data = details(f"{regular};{extra}")
